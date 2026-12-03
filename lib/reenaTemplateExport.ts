@@ -5380,6 +5380,32 @@ export async function generateReenaDocx(options: ExportOptions): Promise<ExportR
     observations.length = 0;
     for (const o of validObservations) observations.push(o);
   }
+  // Name the points whose OBSERVATION cell will print a dash. That cell is
+  // composeObservation(description, category), so a dash means the report row
+  // has NO description stored AND the category has no standard sentence to
+  // stand in for one. Until now the only way to find them was to read the
+  // finished document and work backwards.
+  {
+    const blankObs = observations
+      .map((o, i) => ({ o, i }))
+      .filter(({ o }) => {
+        const t = String(o.observation ?? "").trim();
+        return t === "" || t === "-" || t === "\u2014";
+      })
+      .map(({ o, i }) => ({
+        point: i + 1,
+        id: String((o as unknown as Record<string, unknown>).id || ""),
+        category: o.category,
+        location: o.location,
+      }));
+    if (blankObs.length) {
+      console.warn(
+        "[observation blank] no description stored on these points - their OBSERVATION cell prints a dash:",
+        blankObs
+      );
+    }
+  }
+
   // ---- SUMMARY report: cap the per-point text ----------------------------
   // The Summary report is a condensed overview, and a very long surveyor's
   // note made its row tall enough to push the photo onto the next page. Cap
@@ -6357,11 +6383,14 @@ export async function generateReenaDocx(options: ExportOptions): Promise<ExportR
             if (v === "low" || v === "medium" || v === "high") return v;
             return diff === "red" ? "high" : diff === "yellow" ? "medium" : "low";
           };
-          const deriveObstruction = (category: string, risk: string) => {
-            const base = String(category || "Obstacle").trim() || "Obstacle";
-            const tail = risk === "high" ? "Major Civil Work" : risk === "medium" ? "Clearance Check" : "Review";
-            return `${base} – ${tail}`;
-          };
+          // The point's category, on its own. It used to carry a risk tail
+          // ("Junction left – Review" for low, "– Clearance Check" for
+          // medium, "– Major Civil Work" for high), which only repeated what
+          // the Score Parameter column beside it already says in full - and
+          // on a route where every point is green it printed "– Review" on
+          // every single row.
+          const deriveObstruction = (category: string) =>
+            String(category || "Obstacle").trim() || "Obstacle";
           const deriveScore = (risk: string) =>
             risk === "high"
               ? "High risk; significant clearance / civil work required."
@@ -6444,7 +6473,7 @@ export async function generateReenaDocx(options: ExportOptions): Promise<ExportR
                 cell(String(o.location || "-"), { w: t2cols[1], fill: f }) +
                 cell(gps || "-", { w: t2cols[2], fill: f }) +
                 cell(String(o.km || "-"), { w: t2cols[3], align: "center", fill: f }) +
-                cell(deriveObstruction(o.category, risk), { w: t2cols[4], fill: f }) +
+                cell(deriveObstruction(o.category), { w: t2cols[4], fill: f }) +
                 cell(deriveScore(risk), { w: t2cols[5], fill: f }) +
                 cell(rec || "-", { w: t2cols[6], fill: f }) +
                 "</w:tr>"
@@ -10356,6 +10385,75 @@ export async function generateReenaDocx(options: ExportOptions): Promise<ExportR
     console.error("[export] observation row height floor fix failed (non-fatal):", err);
   }
 
+  // ----- One font for the whole document: Neue Haas Grotesk Text Pro.
+  //
+  // The template names Times New Roman on 14 runs (the observation table
+  // cells) and leaves <w:rPrDefault/> EMPTY, so every other run fell back to
+  // whatever Word's own default happens to be. That is why pages rendered in
+  // different faces - and why each injected section had to name the font
+  // run by run. Two steps fix it for everything, including anything added
+  // later:
+  //   1. a real document default, which every run that names no font inherits
+  //   2. rewrite the fonts that ARE named, in the body, headers and footers
+  //
+  // Safe to apply wholesale here: the template names exactly one font and no
+  // symbol face (Symbol / Wingdings), which would otherwise turn its glyphs
+  // into letters.
+  try {
+    const zip = doc.getZip();
+    const FONT_ALL = "Neue Haas Grotesk Text Pro";
+    const rFontsAll =
+      `<w:rFonts w:ascii="${FONT_ALL}" w:hAnsi="${FONT_ALL}" w:eastAsia="${FONT_ALL}" w:cs="${FONT_ALL}"/>`;
+    const R_FONTS_RE = /<w:rFonts\b[^>]*\/>|<w:rFonts\b[^>]*>[\s\S]*?<\/w:rFonts>/g;
+
+    // 1. Document default + any style that names a face of its own.
+    const stylesFile = zip.file("word/styles.xml");
+    if (stylesFile) {
+      let sx = stylesFile.asText();
+      if (sx.includes("<w:rPrDefault/>")) {
+        sx = sx.replace(
+          "<w:rPrDefault/>",
+          `<w:rPrDefault><w:rPr>${rFontsAll}</w:rPr></w:rPrDefault>`
+        );
+      } else if (/<w:rPrDefault>\s*<w:rPr>/.test(sx)) {
+        sx = sx.replace(
+          /(<w:rPrDefault>\s*<w:rPr>)/,
+          (_m: string, open: string) => open + rFontsAll
+        );
+      } else if (sx.includes("<w:docDefaults>")) {
+        sx = sx.replace(
+          "<w:docDefaults>",
+          `<w:docDefaults><w:rPrDefault><w:rPr>${rFontsAll}</w:rPr></w:rPrDefault>`
+        );
+      }
+      sx = sx.replace(R_FONTS_RE, rFontsAll);
+      zip.file("word/styles.xml", sx);
+    }
+
+    // 2. Every named run font in the body, headers and footers.
+    let partsTouched = 0;
+    let runsRewritten = 0;
+    for (const partName of Object.keys(zip.files)) {
+      if (!/^word\/(document|header\d+|footer\d+)\.xml$/.test(partName)) continue;
+      const part = zip.file(partName);
+      if (!part) continue;
+      const before = part.asText();
+      const after = before.replace(R_FONTS_RE, () => {
+        runsRewritten += 1;
+        return rFontsAll;
+      });
+      if (after !== before) {
+        zip.file(partName, after);
+        partsTouched += 1;
+      }
+    }
+    console.log("[font] whole document set to " + FONT_ALL, {
+      partsTouched,
+      runsRewritten,
+    });
+  } catch (err) {
+    console.error("[font] whole-document font pass failed (non-fatal):", err);
+  }
   // ----- Step 11: Generate output buffer.
   let outBuf: Buffer;
   try {

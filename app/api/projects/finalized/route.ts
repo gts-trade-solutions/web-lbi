@@ -33,16 +33,28 @@ export async function GET(request: Request) {
 
     const [rows] = await pool.query(
       `SELECT pf.id, pf.project_id, pf.file_name, pf.size_bytes, pf.created_at,
-              p.name AS project_name
+              p.name AS project_name, p.created_at AS project_created_at
          FROM project_files pf
          JOIN projects p ON p.id = pf.project_id
         WHERE pf.kind = 'finalized_report'
         ORDER BY pf.created_at DESC`
     );
 
+    // uploadedAt is the NEWEST finalized file (the rows arrive newest
+    // first, so it is the first one seen). projectCreatedAt is the project
+    // itself, which is the only date a finished project with no uploaded
+    // file has. The page shows one or the other and says which.
     const byProject = new Map<
       string,
-      { projectId: string; projectName: string; files: any[]; latest: string; finished: boolean }
+      {
+        projectId: string;
+        projectName: string;
+        files: any[];
+        latest: string;
+        finished: boolean;
+        uploadedAt: string | null;
+        projectCreatedAt: string | null;
+      }
     >();
     for (const r of Array.isArray(rows) ? (rows as any[]) : []) {
       const pid = String(r.project_id);
@@ -53,6 +65,8 @@ export async function GET(request: Request) {
           files: [],
           latest: String(r.created_at || ""),
           finished: false,
+          uploadedAt: r.created_at ? String(r.created_at) : null,
+          projectCreatedAt: r.project_created_at ? String(r.project_created_at) : null,
         });
       }
       byProject.get(pid)!.files.push({
@@ -76,6 +90,9 @@ export async function GET(request: Request) {
         const existing = byProject.get(pid);
         if (existing) {
           existing.finished = true;
+          if (!existing.projectCreatedAt && r.created_at) {
+            existing.projectCreatedAt = String(r.created_at);
+          }
         } else {
           byProject.set(pid, {
             projectId: pid,
@@ -83,6 +100,8 @@ export async function GET(request: Request) {
             files: [],
             latest: String(r.created_at || ""),
             finished: true,
+            uploadedAt: null,
+            projectCreatedAt: r.created_at ? String(r.created_at) : null,
           });
         }
       }

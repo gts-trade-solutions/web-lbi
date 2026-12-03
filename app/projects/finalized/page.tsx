@@ -7,7 +7,17 @@ import { useRouter } from "next/navigation";
 import { toast } from "../../../components/Toast";
 
 type FinalFile = { id: string; fileName: string; size: number; createdAt: string };
-type FinalProject = { projectId: string; projectName: string; files: FinalFile[]; finished?: boolean };
+type FinalProject = {
+  projectId: string;
+  projectName: string;
+  files: FinalFile[];
+  finished?: boolean;
+  /** Newest uploaded finalized report, or null when none was uploaded. */
+  uploadedAt?: string | null;
+  /** When the project itself was created — the only date a finished
+   *  project with no uploaded file has. */
+  projectCreatedAt?: string | null;
+};
 
 function authHeaders(): Record<string, string> {
   const t = typeof window !== "undefined" ? localStorage.getItem("auth_token") : null;
@@ -27,12 +37,27 @@ function fmtDate(s: string) {
   }
 }
 
+/** Date + time, short month — the format the rest of the app uses. */
+function fmtWhen(s?: string | null) {
+  if (!s) return "";
+  const d = new Date(s);
+  if (Number.isNaN(d.getTime())) return String(s);
+  return (
+    d.toLocaleDateString(undefined, { day: "2-digit", month: "short", year: "numeric" }) +
+    ", " +
+    d.toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" })
+  );
+}
+
 export default function FinishedProjectsPage() {
   const router = useRouter();
   const [projects, setProjects] = useState<FinalProject[]>([]);
   const [loading, setLoading] = useState(true);
   const [movingId, setMovingId] = useState("");
   const [dlId, setDlId] = useState("");
+  // Free-text filter over the loaded list — project name or any of its
+  // file names. Client-side: the whole list is already here.
+  const [q, setQ] = useState("");
 
   // Generate and download the project's Word report on the fly (same as the
   // export on the project page), so a finished project can be downloaded here
@@ -142,7 +167,15 @@ export default function FinishedProjectsPage() {
     }
   };
 
-  const totalFiles = projects.reduce((n, p) => n + p.files.length, 0);
+  const needle = q.trim().toLowerCase();
+  const shown = needle
+    ? projects.filter(
+        (p) =>
+          p.projectName.toLowerCase().includes(needle) ||
+          p.files.some((f) => String(f.fileName || "").toLowerCase().includes(needle))
+      )
+    : projects;
+  const totalFiles = shown.reduce((n, p) => n + p.files.length, 0);
 
   return (
     <div style={S.page}>
@@ -161,6 +194,43 @@ export default function FinishedProjectsPage() {
           list.
         </p>
 
+        {!loading && projects.length > 0 && (
+          <div style={{ display: "flex", gap: 8, alignItems: "center", margin: "0 0 12px" }}>
+            <input
+              value={q}
+              onChange={(e) => setQ(e.target.value)}
+              placeholder="Search finished projects by name or file…"
+              style={{
+                flex: 1,
+                minWidth: 0,
+                padding: "10px 12px",
+                borderRadius: 10,
+                border: "1px solid #D0D5DD",
+                background: "#fff",
+                fontSize: 14,
+                outline: "none",
+              }}
+            />
+            {q ? (
+              <button
+                onClick={() => setQ("")}
+                title="Clear the search"
+                style={{
+                  padding: "10px 14px",
+                  borderRadius: 10,
+                  border: "1px solid #D0D5DD",
+                  background: "#fff",
+                  color: "#475467",
+                  fontWeight: 800,
+                  cursor: "pointer",
+                }}
+              >
+                ✕ Clear
+              </button>
+            ) : null}
+          </div>
+        )}
+
         {loading ? (
           <div style={S.empty}>Loading…</div>
         ) : !projects.length ? (
@@ -171,13 +241,28 @@ export default function FinishedProjectsPage() {
         ) : (
           <>
             <div style={S.count}>
-              {projects.length} project{projects.length === 1 ? "" : "s"} · {totalFiles} file
+              {shown.length} project{shown.length === 1 ? "" : "s"} · {totalFiles} file
               {totalFiles === 1 ? "" : "s"}
+              {needle ? ` · filtered from ${projects.length}` : ""}
             </div>
-            {projects.map((p) => (
+            {!shown.length ? (
+              <div style={S.emptyCard}>
+                Nothing matches <b>{q}</b>.
+              </div>
+            ) : null}
+            {shown.map((p) => (
               <div key={p.projectId} style={S.card}>
                 <div style={S.head}>
-                  <div style={S.pname}>📁 {p.projectName}</div>
+                  <div style={{ minWidth: 0 }}>
+                    <div style={S.pname}>📁 {p.projectName}</div>
+                    <div style={{ ...S.meta, marginTop: 2 }}>
+                      {p.uploadedAt
+                        ? `⬆ Uploaded ${fmtWhen(p.uploadedAt)}`
+                        : p.projectCreatedAt
+                          ? `📅 Created ${fmtWhen(p.projectCreatedAt)}`
+                          : ""}
+                    </div>
+                  </div>
                   <div style={{ display: "flex", gap: 8, flexShrink: 0, flexWrap: "wrap", justifyContent: "flex-end" }}>
                     <button
                       style={{ ...S.dl, opacity: dlId === p.projectId ? 0.6 : 1 }}

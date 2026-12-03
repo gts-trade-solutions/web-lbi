@@ -1929,19 +1929,30 @@ export default function ProjectReportsPage() {
     () => (projectId ? `lbi_pinned_points_${projectId}` : ""),
     [projectId]
   );
+  // Load this project's pins. Moving between projects does NOT remount this
+  // page (same route, same component), so the state survives the change of
+  // project — which means this has to write on EVERY key change, including
+  // when there is nothing stored. It used to set the map only when storage
+  // held an array, so opening a project with no pins (a new one, most of
+  // all) left the PREVIOUS project's pins sitting in state, and the next pin
+  // click saved them into the new project's key.
   useEffect(() => {
-    if (!pinStorageKey || typeof window === "undefined") return;
+    if (!pinStorageKey || typeof window === "undefined") {
+      setPinnedIds({});
+      return;
+    }
+    let map: Record<string, boolean> = {};
     try {
       const raw = localStorage.getItem(pinStorageKey);
       const arr = raw ? (JSON.parse(raw) as unknown) : null;
       if (Array.isArray(arr)) {
-        const map: Record<string, boolean> = {};
         for (const id of arr) map[String(id)] = true;
-        setPinnedIds(map);
       }
     } catch {
-      /* ignore bad/missing storage */
+      /* bad/missing storage — start this project with no pins */
+      map = {};
     }
+    setPinnedIds(map);
   }, [pinStorageKey]);
   const togglePinned = (id: string) => {
     setPinnedIds((prev) => {
@@ -1950,10 +1961,12 @@ export default function ProjectReportsPage() {
       else next[id] = true;
       if (pinStorageKey && typeof window !== "undefined") {
         try {
-          localStorage.setItem(
-            pinStorageKey,
-            JSON.stringify(Object.keys(next).filter((k) => next[k]))
-          );
+          // Keep only ids that belong to THIS project. Clears out anything
+          // an earlier version of this page leaked in from another project,
+          // and drops pins on points that have since been deleted.
+          const mine = new Set(reports.map((r) => String(r.id)));
+          const keep = Object.keys(next).filter((k) => next[k] && mine.has(k));
+          localStorage.setItem(pinStorageKey, JSON.stringify(keep));
         } catch {
           /* ignore */
         }

@@ -1,6 +1,11 @@
 "use client";
 
 import React, { useEffect, useMemo, useRef, useState } from "react";
+
+// The same photo editor the points grid opens, so a drawing made from the
+// route map has every tool (curve arrow, measure, redo, dashed and filled
+// shapes) and can be re-opened and edited later.
+import PhotoAnnotator from "../../../../components/PhotoAnnotator";
 import { useParams, useSearchParams, useRouter } from "next/navigation";
 import { loadCanvasSafeImage } from "../../../../lib/authedImage";
 import { formatNePair } from "../../../../lib/coordFormat";
@@ -304,41 +309,24 @@ export default function RouteMapPage() {
   // Carousel state for the lightbox: all photos for the open report + which
   // one is showing. Manual prev/next only — never auto-advances.
   const [lbPhotos, setLbPhotos] = useState<string[]>([]);
+  // Photo ids in the SAME order as lbPhotos. PhotoAnnotator replaces the
+  // photo it is given rather than adding one, so it needs the id, and the
+  // carousel only ever carried urls.
+  const [lbPhotoIds, setLbPhotoIds] = useState<string[]>([]);
+  // The photo being drawn on, or null.
+  const [annotate, setAnnotate] = useState<
+    { url: string; reportId: string; photoId: string } | null
+  >(null);
   const [lbIndex, setLbIndex] = useState(0);
   // Add a video / photo to the open point (authored view only). It uploads to
   // the report and then appears here AND in the shared link.
   const mediaInputRef = useRef<HTMLInputElement | null>(null);
   const [uploadingMedia, setUploadingMedia] = useState(false);
 
-  // ---- Draw-on-image annotation state (authored view only) ----
-  type Stroke = {
-    tool: "arrow" | "darrow" | "pen" | "rect" | "ellipse" | "left" | "right" | "uturn" | "x" | "text";
-    color: string;
-    width: number;
-    points: { x: number; y: number }[]; // pen: path; others: [start, end]; text: [pos]
-    text?: string;
-    fontSize?: number;
-  };
-  const [drawMode, setDrawMode] = useState(false);
-  const [drawTool, setDrawTool] = useState<Stroke["tool"] | "move">("arrow");
-  const [drawColor, setDrawColor] = useState("#FFD400");
-  const [drawWidth, setDrawWidth] = useState(6);
-  const [strokes, setStrokes] = useState<Stroke[]>([]);
-  const [savingAnno, setSavingAnno] = useState(false);
-  // Inline text editor: an input positioned over the canvas at the click point
-  // so the user types directly on the image (no pop-up dialog).
-  const [textDraft, setTextDraft] = useState<
-    | { dispX: number; dispY: number; cx: number; cy: number; font: number; naturalFont: number; value: string }
-    | null
-  >(null);
+  // The lightbox image wrapper. The drawing engine that used to live here
+  // was removed when the route map moved to the shared PhotoAnnotator.
   const imgWrapRef = useRef<HTMLDivElement | null>(null);
-  const drawCanvasRef = useRef<HTMLCanvasElement | null>(null);
-  const drawingRef = useRef<Stroke | null>(null);
-  const baseImgRef = useRef<HTMLImageElement | null>(null);
-  const naturalSizeRef = useRef<{ w: number; h: number }>({ w: 0, h: 0 });
-  // Select/move editing: which committed stroke is selected, and the drag anchor.
-  const [selectedIdx, setSelectedIdx] = useState<number | null>(null);
-  const moveDragRef = useRef<{ x: number; y: number } | null>(null);
+
   const [view, setView] = useState<"map" | "locations">("map");
   // Locations map tour is prepared (not auto-played) after the flowchart.
   const [locReady, setLocReady] = useState(false);
@@ -835,7 +823,9 @@ export default function RouteMapPage() {
   };
 
   // Fetch ALL photo URLs for a report (for the lightbox carousel).
-  const fetchAllPhotos = async (reportId: string): Promise<string[]> => {
+  const fetchAllPhotos = async (
+    reportId: string
+  ): Promise<Array<{ id: string; url: string }>> => {
     try {
       const res = isShare
         ? await fetch(
@@ -862,8 +852,9 @@ export default function RouteMapPage() {
           String(p?.file_name || p?.url || "").toLowerCase().includes("annotated");
         ordered = [...rows].sort((a, b) => (isAnn(b) ? 1 : 0) - (isAnn(a) ? 1 : 0));
       }
-      const list: string[] = ordered.map((x: any) => String(x?.url || "")).filter(Boolean);
-      return list;
+      return ordered
+        .map((x: any) => ({ id: String(x?.id || ""), url: String(x?.url || "") }))
+        .filter((x: { url: string }) => !!x.url);
     } catch {
       return [];
     }
@@ -874,16 +865,22 @@ export default function RouteMapPage() {
   useEffect(() => {
     if (!lightbox) {
       setLbPhotos([]);
+      setLbPhotoIds([]);
       setLbIndex(0);
       return;
     }
     let cancelled = false;
     (async () => {
-      const urls = await fetchAllPhotos(lightbox.reportId);
+      const rows = await fetchAllPhotos(lightbox.reportId);
       if (cancelled) return;
-      const list = urls.length ? urls : lightbox.url ? [lightbox.url] : [];
-      const clickedAt = list.findIndex((u) => sameFile(u, lightbox.url));
-      setLbPhotos(list);
+      const list = rows.length
+        ? rows
+        : lightbox.url
+          ? [{ id: "", url: lightbox.url }]
+          : [];
+      const clickedAt = list.findIndex((p) => sameFile(p.url, lightbox.url));
+      setLbPhotos(list.map((p) => p.url));
+      setLbPhotoIds(list.map((p) => p.id));
       setLbIndex(clickedAt >= 0 ? clickedAt : 0);
     })();
     return () => {
@@ -892,449 +889,7 @@ export default function RouteMapPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [lightbox]);
 
-  // ---- Annotation drawing ----
-  // Reset annotations whenever the shown photo changes or the lightbox closes.
-  useEffect(() => {
-    setStrokes([]);
-    drawingRef.current = null;
-    setDrawMode(false);
-    setTextDraft(null);
-    setSelectedIdx(null);
-  }, [lightbox, lbIndex]);
 
-  // Directional turn arrows (left / right / U-turn) drawn to fit the dragged
-  // box, like a road-survey turn marker.
-  const drawTurnArrow = (
-    ctx: CanvasRenderingContext2D,
-    type: "left" | "right" | "uturn",
-    a: { x: number; y: number },
-    b: { x: number; y: number },
-    color: string,
-    width: number
-  ) => {
-    const L = Math.min(a.x, b.x);
-    const R = Math.max(a.x, b.x);
-    const T = Math.min(a.y, b.y);
-    const B = Math.max(a.y, b.y);
-    const W = R - L;
-    const H = B - T;
-    if (W < 4 || H < 4) return;
-    const cx = (L + R) / 2;
-    const head = Math.max(14, width * 3.5);
-    ctx.strokeStyle = color;
-    ctx.fillStyle = color;
-    ctx.lineWidth = width;
-    ctx.lineCap = "round";
-    ctx.lineJoin = "round";
-    const headAt = (x: number, y: number, angle: number) => {
-      ctx.beginPath();
-      ctx.moveTo(x, y);
-      ctx.lineTo(x - head * Math.cos(angle - Math.PI / 7), y - head * Math.sin(angle - Math.PI / 7));
-      ctx.lineTo(x - head * Math.cos(angle + Math.PI / 7), y - head * Math.sin(angle + Math.PI / 7));
-      ctx.closePath();
-      ctx.fill();
-    };
-    if (type === "uturn") {
-      const legOffset = Math.min(W * 0.28, H * 0.4);
-      const lx = cx - legOffset;
-      const rx = cx + legOffset;
-      const topY = T + legOffset;
-      ctx.beginPath();
-      ctx.moveTo(lx, B);
-      ctx.lineTo(lx, topY);
-      ctx.arc(cx, topY, legOffset, Math.PI, 2 * Math.PI, false); // up and over the top
-      ctx.lineTo(rx, B - head);
-      ctx.stroke();
-      headAt(rx, B, Math.PI / 2); // arrowhead points down
-      return;
-    }
-    // 90° left / right turn: vertical shaft, then curve out to the side.
-    const side = type === "left" ? L : R;
-    ctx.beginPath();
-    ctx.moveTo(cx, B);
-    ctx.lineTo(cx, T + H * 0.5);
-    ctx.quadraticCurveTo(cx, T, side, T);
-    ctx.stroke();
-    headAt(side, T, type === "left" ? Math.PI : 0);
-  };
-
-  const drawOneStroke = (ctx: CanvasRenderingContext2D, s: Stroke) => {
-    ctx.strokeStyle = s.color;
-    ctx.fillStyle = s.color;
-    ctx.lineWidth = s.width;
-    ctx.lineCap = "round";
-    ctx.lineJoin = "round";
-    const pts = s.points;
-    if (!pts.length) return;
-    if (s.tool === "text") {
-      ctx.textBaseline = "top";
-      ctx.font = `bold ${s.fontSize || 32}px system-ui, Segoe UI, Arial, sans-serif`;
-      // Subtle dark outline so light text stays readable on a bright photo.
-      ctx.lineWidth = Math.max(2, (s.fontSize || 32) * 0.06);
-      ctx.strokeStyle = "rgba(0,0,0,0.55)";
-      ctx.strokeText(s.text || "", pts[0].x, pts[0].y);
-      ctx.fillStyle = s.color;
-      ctx.fillText(s.text || "", pts[0].x, pts[0].y);
-      return;
-    }
-    if (s.tool === "pen") {
-      ctx.beginPath();
-      ctx.moveTo(pts[0].x, pts[0].y);
-      for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i].x, pts[i].y);
-      ctx.stroke();
-      return;
-    }
-    const a = pts[0];
-    const b = pts[pts.length - 1];
-    if (s.tool === "rect") {
-      ctx.strokeRect(Math.min(a.x, b.x), Math.min(a.y, b.y), Math.abs(b.x - a.x), Math.abs(b.y - a.y));
-      return;
-    }
-    if (s.tool === "ellipse") {
-      ctx.beginPath();
-      ctx.ellipse((a.x + b.x) / 2, (a.y + b.y) / 2, Math.abs(b.x - a.x) / 2, Math.abs(b.y - a.y) / 2, 0, 0, Math.PI * 2);
-      ctx.stroke();
-      return;
-    }
-    if (s.tool === "left" || s.tool === "right" || s.tool === "uturn") {
-      drawTurnArrow(ctx, s.tool, a, b, s.color, s.width);
-      return;
-    }
-    if (s.tool === "x") {
-      // Cross drawn across the dragged box.
-      ctx.beginPath();
-      ctx.moveTo(a.x, a.y);
-      ctx.lineTo(b.x, b.y);
-      ctx.moveTo(b.x, a.y);
-      ctx.lineTo(a.x, b.y);
-      ctx.stroke();
-      return;
-    }
-    // arrow / double-arrow: shaft + filled head(s)
-    ctx.beginPath();
-    ctx.moveTo(a.x, a.y);
-    ctx.lineTo(b.x, b.y);
-    ctx.stroke();
-    const angle = Math.atan2(b.y - a.y, b.x - a.x);
-    const head = Math.max(14, s.width * 3.5);
-    const arrowHead = (hx: number, hy: number, ang: number) => {
-      ctx.beginPath();
-      ctx.moveTo(hx, hy);
-      ctx.lineTo(hx - head * Math.cos(ang - Math.PI / 7), hy - head * Math.sin(ang - Math.PI / 7));
-      ctx.lineTo(hx - head * Math.cos(ang + Math.PI / 7), hy - head * Math.sin(ang + Math.PI / 7));
-      ctx.closePath();
-      ctx.fill();
-    };
-    arrowHead(b.x, b.y, angle);
-    if (s.tool === "darrow") arrowHead(a.x, a.y, angle + Math.PI); // second head for double-arrow
-  };
-
-  const redrawCanvas = (extra?: Stroke | null) => {
-    const canvas = drawCanvasRef.current;
-    if (!canvas) return;
-    const ctx = canvas.getContext("2d");
-    if (!ctx) return;
-    ctx.clearRect(0, 0, canvas.width, canvas.height);
-    const base = baseImgRef.current;
-    if (base) ctx.drawImage(base, 0, 0, canvas.width, canvas.height);
-    for (const s of strokes) drawOneStroke(ctx, s);
-    if (extra) drawOneStroke(ctx, extra);
-    // Selection outline (move/select mode).
-    if (drawTool === "move" && selectedIdx != null && strokes[selectedIdx]) {
-      const b = strokeBBox(strokes[selectedIdx]);
-      ctx.save();
-      ctx.setLineDash([10, 7]);
-      ctx.strokeStyle = "#22D3EE";
-      ctx.lineWidth = 2;
-      ctx.strokeRect(b.minX - 8, b.minY - 8, b.maxX - b.minX + 16, b.maxY - b.minY + 16);
-      ctx.restore();
-    }
-  };
-
-  // Load the current photo into the canvas when draw mode opens. crossOrigin
-  // lets us export the canvas if the host allows CORS; if not, Save surfaces
-  // a clear error rather than silently failing.
-  useEffect(() => {
-    if (!drawMode || !lightbox) return;
-    const rawUrl = lbPhotos[lbIndex] || lightbox.url;
-    if (!rawUrl) return;
-    // Cross-origin photos (S3) taint the canvas and block toBlob on Save. Route
-    // them through the same-origin (login-only) proxy so the photo loads AND
-    // stays exportable.
-    let cancelled = false;
-    let revoke = () => {};
-    const img = new Image();
-    img.onload = () => {
-      if (cancelled) return;
-      baseImgRef.current = img;
-      const w = img.naturalWidth || 1200;
-      const h = img.naturalHeight || 800;
-      naturalSizeRef.current = { w, h };
-      const canvas = drawCanvasRef.current;
-      if (canvas) {
-        canvas.width = w;
-        canvas.height = h;
-        // Fit within the viewport, preserving aspect, so client→canvas pointer
-        // math has an exact uniform scale with no letterbox offset.
-        const maxW = Math.min(window.innerWidth * 0.62, 1080);
-        const maxH = window.innerHeight * 0.85;
-        const scale = Math.min(maxW / w, maxH / h, 1);
-        canvas.style.width = `${Math.round(w * scale)}px`;
-        canvas.style.height = `${Math.round(h * scale)}px`;
-      }
-      redrawCanvas();
-    };
-    img.onerror = () => {
-      if (!cancelled) baseImgRef.current = null;
-    };
-    if (isShare) {
-      // Share/password viewers have no login token, so the login-only image
-      // proxy (loadCanvasSafeImage) 401s and the image never loads (the map
-      // "blinks"/stays blank). Load the presigned URL directly — canvas taint
-      // is fine here since share viewers only view, never save a drawing.
-      img.src = rawUrl;
-    } else {
-      loadCanvasSafeImage(rawUrl)
-        .then((r) => {
-          revoke = r.revoke;
-          if (cancelled) return revoke();
-          img.src = r.src;
-        })
-        .catch(() => {
-          if (!cancelled) baseImgRef.current = null;
-        });
-    }
-    return () => {
-      cancelled = true;
-      revoke();
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [drawMode, lbIndex, lightbox]);
-
-  // Redraw when committed strokes / selection change while drawing.
-  useEffect(() => {
-    if (drawMode) redrawCanvas();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [strokes, drawMode, selectedIdx, drawTool]);
-
-  const canvasPoint = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    const canvas = drawCanvasRef.current!;
-    const rect = canvas.getBoundingClientRect();
-    return {
-      x: ((e.clientX - rect.left) / rect.width) * canvas.width,
-      y: ((e.clientY - rect.top) / rect.height) * canvas.height,
-    };
-  };
-  // Bounding box of a stroke in canvas coords (for select/move hit-testing).
-  const strokeBBox = (s: Stroke) => {
-    if (s.tool === "text") {
-      const fs = s.fontSize || 32;
-      const w = Math.max(20, (s.text?.length || 1) * fs * 0.6);
-      return { minX: s.points[0].x, minY: s.points[0].y, maxX: s.points[0].x + w, maxY: s.points[0].y + fs * 1.2 };
-    }
-    const xs = s.points.map((p) => p.x);
-    const ys = s.points.map((p) => p.y);
-    return { minX: Math.min(...xs), minY: Math.min(...ys), maxX: Math.max(...xs), maxY: Math.max(...ys) };
-  };
-  const hitTest = (p: { x: number; y: number }): number | null => {
-    const pad = 12;
-    for (let i = strokes.length - 1; i >= 0; i--) {
-      const b = strokeBBox(strokes[i]);
-      if (p.x >= b.minX - pad && p.x <= b.maxX + pad && p.y >= b.minY - pad && p.y <= b.maxY + pad) return i;
-    }
-    return null;
-  };
-  // Resize the selected annotation: text scales its font; every other shape
-  // scales its geometry (and line width) around its own centre.
-  const resizeSelected = (factor: number) => {
-    if (selectedIdx == null) return;
-    setStrokes((prev) =>
-      prev.map((s, i) => {
-        if (i !== selectedIdx) return s;
-        if (s.tool === "text") {
-          return { ...s, fontSize: Math.max(10, Math.round((s.fontSize || 32) * factor)) };
-        }
-        const b = strokeBBox(s);
-        const cx = (b.minX + b.maxX) / 2;
-        const cy = (b.minY + b.maxY) / 2;
-        return {
-          ...s,
-          width: Math.min(60, Math.max(1, s.width * factor)),
-          points: s.points.map((p) => ({ x: cx + (p.x - cx) * factor, y: cy + (p.y - cy) * factor })),
-        };
-      })
-    );
-  };
-  const deleteSelected = () => {
-    if (selectedIdx == null) return;
-    setStrokes((prev) => prev.filter((_, i) => i !== selectedIdx));
-    setSelectedIdx(null);
-  };
-
-  const onDrawDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    if (!drawMode) return;
-    e.preventDefault();
-    // Commit any text still being typed BEFORE handling this click. Clicking a
-    // new spot reuses the same <input> (no blur fires), which was silently
-    // discarding the previous text.
-    if (textDraft) {
-      const d = textDraft;
-      if (d.value.trim()) {
-        setStrokes((prev) => [
-          ...prev,
-          {
-            tool: "text",
-            color: drawColor,
-            width: drawWidth,
-            points: [{ x: d.cx, y: d.cy }],
-            text: d.value.trim(),
-            fontSize: d.naturalFont,
-          },
-        ]);
-      }
-      setTextDraft(null);
-      // The click that dismisses the editor shouldn't also start a new shape;
-      // only re-open a text editor if the Text tool is active.
-      if (drawTool !== "text") return;
-    }
-    const p = canvasPoint(e);
-    if (drawTool === "move") {
-      (e.target as HTMLCanvasElement).setPointerCapture(e.pointerId);
-      const idx = hitTest(p);
-      setSelectedIdx(idx);
-      moveDragRef.current = idx != null ? { x: p.x, y: p.y } : null;
-      redrawCanvas();
-      return;
-    }
-    if (drawTool === "text") {
-      // Open an inline editor at the click point — type directly on the image.
-      const canvas = drawCanvasRef.current;
-      const wrap = imgWrapRef.current;
-      if (!canvas || !wrap) return;
-      const wrapRect = wrap.getBoundingClientRect();
-      const canvasRect = canvas.getBoundingClientRect();
-      const naturalFont = Math.max(28, drawWidth * 7);
-      const scale = canvas.width ? canvasRect.width / canvas.width : 1;
-      setTextDraft({
-        dispX: e.clientX - wrapRect.left,
-        dispY: e.clientY - wrapRect.top,
-        cx: p.x,
-        cy: p.y,
-        naturalFont,
-        font: naturalFont * scale,
-        value: "",
-      });
-      return; // no drag stroke for text
-    }
-    (e.target as HTMLCanvasElement).setPointerCapture(e.pointerId);
-    drawingRef.current = { tool: drawTool as Stroke["tool"], color: drawColor, width: drawWidth, points: [p, p] };
-    redrawCanvas(drawingRef.current);
-  };
-  const onDrawMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    if (!drawMode) return;
-    const p = canvasPoint(e);
-    // Select/move: drag the selected annotation.
-    if (drawTool === "move") {
-      if (selectedIdx == null || !moveDragRef.current) return;
-      const dx = p.x - moveDragRef.current.x;
-      const dy = p.y - moveDragRef.current.y;
-      moveDragRef.current = { x: p.x, y: p.y };
-      setStrokes((prev) =>
-        prev.map((s, i) =>
-          i === selectedIdx
-            ? { ...s, points: s.points.map((pt) => ({ x: pt.x + dx, y: pt.y + dy })) }
-            : s
-        )
-      );
-      return;
-    }
-    if (!drawingRef.current) return;
-    if (drawTool === "pen") drawingRef.current.points.push(p);
-    else drawingRef.current.points[1] = p;
-    redrawCanvas(drawingRef.current);
-  };
-  const onDrawUp = () => {
-    moveDragRef.current = null;
-    if (!drawingRef.current) return;
-    const s = drawingRef.current;
-    drawingRef.current = null;
-    setStrokes((prev) => [...prev, s]);
-  };
-
-  // Commit the inline text editor into a text stroke (on Enter / blur).
-  const commitText = () => {
-    const d = textDraft;
-    if (d && d.value.trim()) {
-      setStrokes((prev) => [
-        ...prev,
-        {
-          tool: "text",
-          color: drawColor,
-          width: drawWidth,
-          points: [{ x: d.cx, y: d.cy }],
-          text: d.value.trim(),
-          fontSize: d.naturalFont,
-        },
-      ]);
-    }
-    setTextDraft(null);
-  };
-
-  const saveAnnotated = async () => {
-    const canvas = drawCanvasRef.current;
-    if (!canvas || !lightbox || savingAnno) return;
-    setSavingAnno(true);
-    try {
-      // Bake in text still being typed (editor open when Save was pressed).
-      if (textDraft && textDraft.value.trim()) {
-        const ctx = canvas.getContext("2d");
-        if (ctx)
-          drawOneStroke(ctx, {
-            tool: "text",
-            color: drawColor,
-            width: drawWidth,
-            points: [{ x: textDraft.cx, y: textDraft.cy }],
-            text: textDraft.value.trim(),
-            fontSize: textDraft.naturalFont,
-          });
-        setTextDraft(null);
-      }
-      const blob: Blob | null = await new Promise((resolve) =>
-        canvas.toBlob((b) => resolve(b), "image/jpeg", 0.92)
-      );
-      if (!blob)
-        throw new Error(
-          "Couldn't export the annotated image — the photo host is blocking cross-origin canvas export."
-        );
-      const fd = new FormData();
-      fd.append("file", blob, `annotated_${Date.now()}.jpg`);
-      fd.append("folder", "uploads");
-      fd.append("reportId", lightbox.reportId);
-      fd.append("width", String(canvas.width));
-      fd.append("height", String(canvas.height));
-      const res = await fetch("/api/upload", {
-        method: "POST",
-        credentials: "include",
-        headers: authHeaders(),
-        body: fd,
-      });
-      const data = await res.json().catch(() => ({} as any));
-      if (!res.ok) throw new Error(data?.error || "Upload failed");
-      const newUrl = String(data?.url || data?.photo?.url || "");
-      const urls = await fetchAllPhotos(lightbox.reportId);
-      setStrokes([]);
-      setDrawMode(false);
-      if (urls.length) {
-        setLbPhotos(urls);
-        const at = newUrl ? urls.findIndex((u) => sameFile(u, newUrl)) : -1;
-        setLbIndex(at >= 0 ? at : urls.length - 1);
-      }
-    } catch (err) {
-      alert((err as { message?: string })?.message || "Failed to save the annotated image.");
-    } finally {
-      setSavingAnno(false);
-    }
-  };
 
   // Upload a video (or photo) and attach it to the currently open point, so it
   // shows in the route-map carousel here and in the client's shared link.
@@ -1357,11 +912,12 @@ export default function RouteMapPage() {
       const newUrl = String(data?.url || data?.photo?.url || "");
       // Refresh this point's preview + carousel so the new clip appears.
       delete photoCacheRef.current[lightbox.reportId];
-      const urls = await fetchAllPhotos(lightbox.reportId);
-      if (urls.length) {
-        setLbPhotos(urls);
-        const at = newUrl ? urls.findIndex((u) => sameFile(u, newUrl)) : -1;
-        setLbIndex(at >= 0 ? at : urls.length - 1);
+      const rows = await fetchAllPhotos(lightbox.reportId);
+      if (rows.length) {
+        setLbPhotos(rows.map((p) => p.url));
+        setLbPhotoIds(rows.map((p) => p.id));
+        const at = newUrl ? rows.findIndex((p) => sameFile(p.url, newUrl)) : -1;
+        setLbIndex(at >= 0 ? at : rows.length - 1);
       }
     } catch (err) {
       alert((err as { message?: string })?.message || "Failed to add the video.");
@@ -2159,58 +1715,12 @@ export default function RouteMapPage() {
           <div style={styles.lightbox} onClick={() => setLightbox(null)}>
             <div style={styles.lightboxCard} onClick={(e) => e.stopPropagation()}>
               <div style={styles.lightboxImgWrap} ref={imgWrapRef}>
-                {drawMode ? (
-                  <canvas
-                    ref={drawCanvasRef}
-                    style={styles.drawCanvas}
-                    onPointerDown={onDrawDown}
-                    onPointerMove={onDrawMove}
-                    onPointerUp={onDrawUp}
-                    onPointerLeave={onDrawUp}
-                  />
-                ) : isVideoUrl(curUrl) ? (
+                {isVideoUrl(curUrl) ? (
                   <video src={curUrl} controls playsInline style={styles.lightboxImg} />
                 ) : (
                   <img src={curUrl} alt="" style={styles.lightboxImg} />
                 )}
-                {drawMode && textDraft ? (
-                  <input
-                    autoFocus
-                    value={textDraft.value}
-                    placeholder="Short label…"
-                    maxLength={40}
-                    onChange={(e) =>
-                      setTextDraft((d) => (d ? { ...d, value: e.target.value } : d))
-                    }
-                    onKeyDown={(e) => {
-                      if (e.key === "Enter") {
-                        e.preventDefault();
-                        commitText();
-                      } else if (e.key === "Escape") {
-                        setTextDraft(null);
-                      }
-                    }}
-                    onBlur={commitText}
-                    style={{
-                      position: "absolute",
-                      left: textDraft.dispX,
-                      top: textDraft.dispY,
-                      font: `bold ${Math.max(12, textDraft.font)}px system-ui, Segoe UI, Arial, sans-serif`,
-                      color: drawColor,
-                      background: "rgba(0,0,0,0.35)",
-                      border: "1px dashed rgba(255,255,255,0.85)",
-                      outline: "none",
-                      padding: "0 2px",
-                      margin: 0,
-                      lineHeight: 1.1,
-                      minWidth: 60,
-                      maxWidth: "90%",
-                      caretColor: drawColor,
-                      zIndex: 5,
-                    }}
-                  />
-                ) : null}
-                {total > 1 && !drawMode ? (
+                {total > 1 ? (
                   <>
                     <button
                       style={{ ...styles.lbNav, ...styles.lbNavPrev }}
@@ -2265,138 +1775,30 @@ export default function RouteMapPage() {
                   ) : null}
                 </div>
 
+                {/* Drawing opens the SAME editor the points grid uses
+                    (components/PhotoAnnotator). This panel used to be a second,
+                    smaller canvas with its own tools, which drifted from it:
+                    no curve arrow, no measure, no redo, no dashed/filled shapes,
+                    no re-editing a saved drawing. */}
                 {!isShare && !isVideoUrl(curUrl) ? (
                   <div style={styles.drawPanel}>
-                    {!drawMode ? (
-                      <button style={styles.drawBtn} onClick={() => setDrawMode(true)}>
-                        ✏️ Draw on photo
-                      </button>
-                    ) : (
-                      <>
-                        <div style={styles.drawTools}>
-                          {([
-                            ["move", "✥", "Move / select"],
-                            ["arrow", "➔", "Arrow"],
-                            ["darrow", "↔", "Double arrow (measure H / W)"],
-                            ["pen", "✎", "Free line"],
-                            ["rect", "▭", "Rectangle"],
-                            ["ellipse", "◯", "Ellipse"],
-                            ["left", "↰", "Left turn"],
-                            ["right", "↱", "Right turn"],
-                            ["uturn", "↩", "U-turn"],
-                            ["x", "✕", "X mark"],
-                            ["text", "T", "Text"],
-                          ] as const).map(([t, icon, label]) => (
-                            <button
-                              key={t}
-                              onClick={() => setDrawTool(t)}
-                              style={{
-                                ...styles.toolBtn,
-                                ...(drawTool === t ? styles.toolBtnActive : {}),
-                              }}
-                              title={label}
-                            >
-                              {icon}
-                            </button>
-                          ))}
-                          {([
-                            ["#FFD400", "Yellow"],
-                            ["#FF7A00", "Orange"],
-                            ["#1E3A8A", "Navy blue"],
-                            ["#E11D2E", "Red"],
-                          ] as const).map(([c, label]) => (
-                            <button
-                              key={c}
-                              onClick={() => setDrawColor(c)}
-                              title={label}
-                              aria-label={label}
-                              style={{
-                                ...styles.swatch,
-                                background: c,
-                                outline:
-                                  drawColor.toLowerCase() === c.toLowerCase()
-                                    ? "2px solid #0f172a"
-                                    : "2px solid transparent",
-                              }}
-                            />
-                          ))}
-                          <input
-                            type="color"
-                            value={drawColor}
-                            onChange={(e) => setDrawColor(e.target.value)}
-                            style={styles.colorInput}
-                            title="Custom colour"
-                          />
-                          <select
-                            value={drawWidth}
-                            onChange={(e) => setDrawWidth(Number(e.target.value))}
-                            style={styles.widthSelect}
-                            title="Line width"
-                          >
-                            <option value={3}>Thin</option>
-                            <option value={6}>Medium</option>
-                            <option value={10}>Thick</option>
-                          </select>
-                        </div>
-                        {drawTool === "move" ? (
-                          <div style={{ fontSize: 11, fontWeight: 700, color: "#64748b" }}>
-                            {selectedIdx == null
-                              ? "Tap any drawing or text to select, then drag to move."
-                              : "Drag to move · − / + to resize · Delete to remove."}
-                          </div>
-                        ) : null}
-                        {drawTool === "move" && selectedIdx != null ? (
-                          <div style={styles.drawActions}>
-                            <button style={styles.drawBtnGhost} onClick={() => resizeSelected(0.85)}>
-                              − Smaller
-                            </button>
-                            <button style={styles.drawBtnGhost} onClick={() => resizeSelected(1.18)}>
-                              Larger +
-                            </button>
-                            <button style={styles.drawBtnGhost} onClick={deleteSelected}>
-                              Delete
-                            </button>
-                          </div>
-                        ) : null}
-                        <div style={styles.drawActions}>
-                          <button
-                            style={styles.drawBtnGhost}
-                            onClick={() => setStrokes((s) => s.slice(0, -1))}
-                            disabled={!strokes.length}
-                          >
-                            Undo
-                          </button>
-                          <button
-                            style={styles.drawBtnGhost}
-                            onClick={() => setStrokes([])}
-                            disabled={!strokes.length}
-                          >
-                            Clear
-                          </button>
-                          <button
-                            style={styles.drawBtnGhost}
-                            onClick={() => {
-                              setStrokes([]);
-                              setTextDraft(null);
-                              setDrawMode(false);
-                            }}
-                          >
-                            Cancel
-                          </button>
-                          <button
-                            style={styles.drawBtnPrimary}
-                            onClick={saveAnnotated}
-                            disabled={savingAnno || !strokes.length}
-                          >
-                            {savingAnno ? "Saving…" : "Save"}
-                          </button>
-                        </div>
-                      </>
-                    )}
+                    <button
+                      style={styles.drawBtn}
+                      onClick={() => {
+                        const photoId = lbPhotoIds[lbIndex] || "";
+                        if (!photoId) {
+                          alert("This photo cannot be edited — reopen the point and try again.");
+                          return;
+                        }
+                        setAnnotate({ url: curUrl, reportId: lightbox.reportId, photoId });
+                      }}
+                    >
+                      ✏️ Draw on photo
+                    </button>
                   </div>
                 ) : null}
 
-                {!isShare && !drawMode ? (
+                {!isShare ? (
                   <div
                     style={{
                       marginTop: 10,
@@ -2534,6 +1936,28 @@ export default function RouteMapPage() {
             </div>
           </div>
         </div>
+      )}
+
+      {annotate && !isShare && (
+        <PhotoAnnotator
+          photoUrl={annotate.url}
+          reportId={annotate.reportId}
+          photoId={annotate.photoId}
+          onClose={() => setAnnotate(null)}
+          onSaved={async () => {
+            const reportId = annotate.reportId;
+            setAnnotate(null);
+            // The drawing REPLACES the photo, so its url can be unchanged
+            // and the browser would serve the old bytes from cache. Drop
+            // this point's cached preview and re-read the carousel.
+            delete photoCacheRef.current[reportId];
+            const rows = await fetchAllPhotos(reportId);
+            if (rows.length) {
+              setLbPhotos(rows.map((p) => p.url));
+              setLbPhotoIds(rows.map((p) => p.id));
+            }
+          }}
+        />
       )}
 
       {shareOpen && !isShare && (
@@ -3710,14 +3134,6 @@ const styles: Record<string, React.CSSProperties> = {
   },
   lbNavPrev: { left: 12 },
   lbNavNext: { right: 12 },
-  drawCanvas: {
-    maxWidth: "100%",
-    maxHeight: "85vh",
-    background: "#0b1220",
-    cursor: "crosshair",
-    touchAction: "none",
-    display: "block",
-  },
   drawPanel: {
     marginTop: "auto",
     paddingTop: 14,
@@ -3736,18 +3152,6 @@ const styles: Record<string, React.CSSProperties> = {
     cursor: "pointer",
     color: "#0f172a",
   },
-  drawTools: { display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" },
-  toolBtn: {
-    width: 38,
-    height: 38,
-    borderRadius: 8,
-    border: "1px solid #d7dbe0",
-    background: "#fff",
-    fontSize: 18,
-    cursor: "pointer",
-    color: "#0f172a",
-  },
-  toolBtnActive: { background: "#0f172a", color: "#fff", borderColor: "#0f172a" },
   colorInput: { width: 38, height: 38, border: "1px solid #d7dbe0", borderRadius: 8, cursor: "pointer", padding: 2, background: "#fff" },
   swatch: {
     width: 30,
