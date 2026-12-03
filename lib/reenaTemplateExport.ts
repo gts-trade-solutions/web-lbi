@@ -10404,6 +10404,92 @@ export async function generateReenaDocx(options: ExportOptions): Promise<ExportR
 /**
  * Diagnostics shape used by GET /api/projects/[id]/export-debug.
  */
+/**
+ * Fill in the place name for a project's points, without exporting.
+ *
+ * The report's LOCATION cell is worked out AT EXPORT TIME: the export
+ * reverse-geocodes each point's GPS and caches the answer in
+ * reports.resolved_location. Until an export has run there is nothing
+ * stored, which is why the points grid showed an empty location on every
+ * row. This does the same resolve on demand so the names are visible (and
+ * correctable) in the grid, and the next export reuses the cache.
+ *
+ * Only points with NOTHING usable stored are touched - a name the user
+ * typed is never overwritten. Nominatim allows ~1 request a second and
+ * reverseGeocodeLocation throttles to that, so a long route takes a while.
+ * `limit` caps ONE call to about a minute of work: a request that ran for ten
+ * minutes would be cut off by the reverse proxy long before it finished, and
+ * the caller would be told nothing. Press the button again for the rest -
+ * `remaining` says how many are still to do.
+ */
+export async function fillProjectLocations(
+  projectId: string,
+  limit = 60
+): Promise<{
+  total: number;
+  filled: number;
+  alreadySet: number;
+  failed: number;
+  noGps: number;
+  remaining: number;
+}> {
+  await ensureResolvedLocationColumn();
+  const [rows] = await pool.query(
+    "SELECT * FROM reports WHERE project_id = ? ORDER BY sort_order ASC, created_at ASC",
+    [projectId]
+  );
+  const reports = (Array.isArray(rows) ? rows : []) as Row[];
+  let filled = 0;
+  let alreadySet = 0;
+  let failed = 0;
+  let noGps = 0;
+  let remaining = 0;
+  let done = 0;
+  for (const r of reports) {
+    const existing = getExistingLocation(r);
+    if (existing && !isCoordinateOnlyLocation(existing)) {
+      alreadySet += 1;
+      continue;
+    }
+    const lat = pickLat(r);
+    const lng = pickLng(r);
+    if (lat === null || lng === null) {
+      noGps += 1;
+      continue;
+    }
+    if (done >= limit) {
+      remaining += 1;
+      continue;
+    }
+    done += 1;
+    const name = await reverseGeocodeLocation(lat, lng);
+    if (!name || hasNonLatinScript(name)) {
+      failed += 1;
+      continue;
+    }
+    try {
+      await pool.execute("UPDATE reports SET resolved_location = ? WHERE id = ?", [
+        name,
+        r.id,
+      ]);
+      filled += 1;
+    } catch (err) {
+      console.warn("[fill locations] update failed for", r.id, err);
+      failed += 1;
+    }
+  }
+  console.log("[fill locations] done", {
+    projectId,
+    total: reports.length,
+    filled,
+    alreadySet,
+    failed,
+    noGps,
+    remaining,
+  });
+  return { total: reports.length, filled, alreadySet, failed, noGps, remaining };
+}
+
 export type ExportDebugReport = {
   projectId: string;
   reportsCount: number;

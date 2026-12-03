@@ -1813,6 +1813,48 @@ export default function ProjectReportsPage() {
   const [coordLatVal, setCoordLatVal] = useState<string>("");
   const [coordLonVal, setCoordLonVal] = useState<string>("");
   const [coordSaving, setCoordSaving] = useState(false);
+  // Work out the missing place names from GPS, in one go.
+  const [fillLocBusy, setFillLocBusy] = useState(false);
+
+  const fillLocations = async () => {
+    if (fillLocBusy || !projectId) return;
+    const missing = reports.filter((r) => !rowLocation(r)).length;
+    if (!missing) {
+      toast("Every point already has a location.");
+      return;
+    }
+    const ok = await confirmDialog(
+      `Work out the place name for ${missing} point(s) from their GPS? ` +
+        `The free map service allows about one lookup a second, so this runs in ` +
+        `batches of 60 and takes about a minute each time. Names you have typed ` +
+        `yourself are left alone.`,
+      { confirmText: "Fill locations" }
+    );
+    if (!ok) return;
+    try {
+      setFillLocBusy(true);
+      const data = await apiRequestJson(
+        `/api/projects/${encodeURIComponent(projectId)}/resolve-locations`,
+        { method: "POST" }
+      );
+      await fetchReports(q, sortDir, vmFilter);
+      const filled = Number(data?.filled || 0);
+      const failed = Number(data?.failed || 0);
+      const noGps = Number(data?.noGps || 0);
+      const remaining = Number(data?.remaining || 0);
+      toast(
+        `Filled ${filled} location(s).` +
+          (remaining ? ` ${remaining} still to do — press Fill locations again.` : "") +
+          (failed ? ` ${failed} could not be worked out — type those in.` : "") +
+          (noGps ? ` ${noGps} have no GPS.` : "")
+      );
+    } catch (e: any) {
+      toast(e?.message || "Could not work out the locations");
+    } finally {
+      setFillLocBusy(false);
+    }
+  };
+
   // Inline edit of the point's place name, straight from the grid.
   const [locEditId, setLocEditId] = useState<string>("");
   const [locEditVal, setLocEditVal] = useState<string>("");
@@ -4571,6 +4613,25 @@ export default function ProjectReportsPage() {
                     : `Build a Summary report from the ${pinnedCount} pinned point(s)`;
                 return (
                   <span style={{ marginLeft: "auto", display: "inline-flex", gap: 8 }}>
+                    {/* The report works the LOCATION cell out from GPS at
+                        export time, so a fresh project has no place name
+                        stored and every row reads "Set location". This
+                        resolves them now, into the grid. */}
+                    <button
+                      type="button"
+                      onClick={fillLocations}
+                      disabled={fillLocBusy}
+                      title="Work out the missing place names from each point's GPS and show them here. Anything you typed yourself is left alone."
+                      style={{
+                        ...btnBase,
+                        cursor: fillLocBusy ? "wait" : "pointer",
+                        border: "1px solid #D0D5DD",
+                        background: "#fff",
+                        color: "#344054",
+                      }}
+                    >
+                      {fillLocBusy ? "📍 Working…" : "📍 Fill locations"}
+                    </button>
                     <button
                       type="button"
                       onClick={() => exportPinnedSummary("docx")}
