@@ -1135,6 +1135,16 @@ const GA_DRAWING_SIZE: [number, number] = [1142, 775];
  */
 const ROUTE_KEY_POINTS_PAGE: boolean = false;
 
+/**
+ * The Summary report's "Category / Work Item | Count | Key Note" table.
+ * Turned OFF on 2026-12-03 - the client does not want it in the report. It
+ * counted points against a FIXED ten-item taxonomy by keyword, so on most
+ * routes nearly every row read 0 / "Not specified" and the table said
+ * nothing. Set this back to true to restore it; the taxonomy and the table
+ * builder are untouched below.
+ */
+const WORK_ITEM_TABLE: boolean = false;
+
 // The GA drawing slot in the template holds ONE image. When several GA images
 // were uploaded, lay them out in a grid on a single canvas that matches the GA
 // slot's aspect ratio, so all of them show (not just the first) and nothing is
@@ -1567,56 +1577,95 @@ function conclusionSanitizeInline(t: string): string {
     .replace(/\s+/g, " ");
 }
 
-// Convert the inline part of a conclusion block (text + <strong>/<b> + <br/>)
-// into Word runs.
+/** Character formatting carried through a conclusion block. */
+type ConclusionFmt = { b: boolean; i: boolean; u: boolean; s: boolean };
+
+// Convert the inline part of a conclusion block into Word runs, tracking the
+// character formatting the editor's toolbar can apply: bold, italic,
+// underline and strikethrough, plus hard line breaks. Every tag listed here
+// is one the toolbar emits, so what the user sees in the box is what Word
+// renders. Anything else is dropped by conclusionSanitizeInline.
 function conclusionInlineRunsToOoxml(inner: string, sz: number): string {
-  const runText = (t: string, bold: boolean): string => {
+  const runText = (t: string, f: ConclusionFmt): string => {
     const safe = conclusionSanitizeInline(t);
     if (!safe) return "";
     return (
-      `<w:r><w:rPr>${bold ? "<w:b/><w:bCs/>" : ""}` +
+      `<w:r><w:rPr>` +
+      (f.b ? "<w:b/><w:bCs/>" : "") +
+      (f.i ? "<w:i/><w:iCs/>" : "") +
+      (f.u ? '<w:u w:val="single"/>' : "") +
+      (f.s ? "<w:strike/>" : "") +
       `<w:color w:val="111111"/><w:sz w:val="${sz}"/><w:szCs w:val="${sz}"/></w:rPr>` +
       `<w:t xml:space="preserve">${safe}</w:t></w:r>`
     );
   };
   let out = "";
-  let bold = false;
+  const fmt: ConclusionFmt = { b: false, i: false, u: false, s: false };
   let last = 0;
-  const tokenRe = /<\/?(strong|b|br)\s*\/?>/gi;
+  // Attributes are allowed on the tag (<b style=...> from a paste). The
+  // word boundary stops "b" matching the "b" of <br> and "s" the "s" of
+  // <strike> or <span>.
+  const tokenRe = /<\/?(strong|b|em|i|u|s|strike|del|br)\b[^>]*>/gi;
   let m: RegExpExecArray | null;
   while ((m = tokenRe.exec(inner)) !== null) {
-    out += runText(inner.slice(last, m.index).replace(/\s+/g, " "), bold);
+    out += runText(inner.slice(last, m.index).replace(/\s+/g, " "), { ...fmt });
     const tag = m[1].toLowerCase();
+    const open = m[0][1] !== "/"; // "<strong>" opens, "</strong>" closes
     if (tag === "br") out += "<w:r><w:br/></w:r>";
-    else bold = m[0][1] !== "/"; // "<strong>" opens, "</strong>" closes
+    else if (tag === "strong" || tag === "b") fmt.b = open;
+    else if (tag === "em" || tag === "i") fmt.i = open;
+    else if (tag === "u") fmt.u = open;
+    else fmt.s = open; // s / strike / del
     last = tokenRe.lastIndex;
   }
-  out += runText(inner.slice(last).replace(/\s+/g, " "), bold);
+  out += runText(inner.slice(last).replace(/\s+/g, " "), { ...fmt });
   return out;
 }
 
-// Turn the fixed Conclusion HTML (<p>, <strong>, <br/>, <ul>/<li>) into neat
-// Word paragraphs: proper paragraph breaks, bold sub-headers and bullet lists,
-// instead of one flat run (or a blank page when the saved value is empty).
+// Turn the Conclusion HTML into neat Word paragraphs: paragraph breaks, bold
+// sub-headers, bullet AND numbered lists, and the alignment set from the
+// editor's toolbar - instead of one flat run (or a blank page when the saved
+// value is empty).
 function conclusionHtmlToOoxml(html: string): string {
   // 16pt (sz 32) — the reference report's Conclusion & Certification page sets
   // every body line and bullet at 16pt. 11pt read far too small on A3.
   const BODY = 32;
   const src = String(html || "");
   const paras: string[] = [];
-  // <p> and <div> both act as paragraph blocks (contentEditable emits <div> for
-  // new lines when the conclusion is edited). <ul> becomes a bulleted list.
-  const blockRe = /<ul\b[^>]*>([\s\S]*?)<\/ul>|<(?:p|div)\b[^>]*>([\s\S]*?)<\/(?:p|div)>/gi;
+  // <p> and <div> are paragraph blocks (contentEditable emits <div> for new
+  // lines). <ul> is a bulleted list, <ol> a numbered one. Groups: 1 = list
+  // tag, 2 = list inner, 3 = block tag, 4 = block attributes (alignment lives
+  // there), 5 = block inner.
+  const blockRe =
+    /<(ul|ol)\b[^>]*>([\s\S]*?)<\/\1\s*>|<(p|div)\b([^>]*)>([\s\S]*?)<\/\3\s*>/gi;
+  // Alignment set from the toolbar. execCommand writes it as an inline
+  // style ("text-align: center"); a pasted document may use align="center".
+  const alignOf = (attrs: string): string => {
+    const m2 =
+      String(attrs || "").match(/text-align\s*:\s*(left|center|right|justify)/i) ||
+      String(attrs || "").match(/\balign\s*=\s*["']?(left|center|right|justify)/i);
+    if (!m2) return "";
+    const a = m2[1].toLowerCase();
+    return a === "justify" ? "both" : a;
+  };
   let m: RegExpExecArray | null;
   while ((m = blockRe.exec(src)) !== null) {
     if (m[1] !== undefined) {
-      // <ul> list → one bulleted paragraph per <li>
+      // <ul>/<ol> → one list paragraph per <li>, numbered when ordered.
+      const ordered = m[1].toLowerCase() === "ol";
       const liRe = /<li\b[^>]*>([\s\S]*?)<\/li>/gi;
       let li: RegExpExecArray | null;
-      while ((li = liRe.exec(m[1])) !== null) {
+      let liNo = 0;
+      while ((li = liRe.exec(m[2])) !== null) {
+        liNo += 1;
+        // The number is written into the run rather than using a Word
+        // numbering definition: the template ships no numbering.xml, and a
+        // list that renumbers itself is not worth adding one part + three
+        // relationships for.
+        const marker = ordered ? `${liNo}.  ` : "•  ";
         const bullet =
           `<w:r><w:rPr><w:color w:val="111111"/><w:sz w:val="${BODY}"/><w:szCs w:val="${BODY}"/></w:rPr>` +
-          `<w:t xml:space="preserve">•  </w:t></w:r>`;
+          `<w:t xml:space="preserve">${marker}</w:t></w:r>`;
         paras.push(
           `<w:p><w:pPr><w:spacing w:before="0" w:after="40" w:line="264" w:lineRule="auto"/>` +
             `<w:ind w:left="360" w:hanging="220"/></w:pPr>` +
@@ -1626,12 +1675,14 @@ function conclusionHtmlToOoxml(html: string): string {
         );
       }
     } else {
-      // <p> → one paragraph. Justify normal prose (both edges), BUT a paragraph
-      // that contains hard line breaks (<br/>) — e.g. the "Issued By / For and
-      // on behalf of: / RACE LBI …" signature block — must be LEFT-aligned.
-      // Justifying short <br/> lines spreads each word across the whole page.
-      const inner = m[2];
-      const jc = /<br\b/i.test(inner) ? "left" : "both";
+      // <p>/<div> → one paragraph. The toolbar's alignment wins. With none
+      // set, justify normal prose (both edges) BUT left-align a paragraph
+      // holding hard line breaks - e.g. the "Issued By / For and on behalf
+      // of: / RACE LBI …" signature block. Justifying short <br/> lines
+      // spreads each word across the whole page.
+      const inner = m[5];
+      const chosen = alignOf(m[4] || "");
+      const jc = chosen || (/<br\b/i.test(inner) ? "left" : "both");
       paras.push(
         `<w:p><w:pPr><w:spacing w:before="0" w:after="120" w:line="264" w:lineRule="auto"/><w:jc w:val="${jc}"/></w:pPr>` +
           conclusionInlineRunsToOoxml(inner, BODY) +
@@ -4276,13 +4327,18 @@ export async function generateReenaDocx(options: ExportOptions): Promise<ExportR
     "TURNING CIRCLE DRAWING:",
     "STABILITY DRAWING:",
   ];
-  const gaHeadings: string[] = summaryMode
-    ? []
-    : gaImageUrls.map((_u, idx) => {
-        const m = String(gaImageNames[idx] || "").match(/^([A-Z]{3,6})__/);
-        if (m && GA_HEADINGS_BY_TAG[m[1]]) return GA_HEADINGS_BY_TAG[m[1]];
-        return GA_HEADINGS_POSITIONAL[idx] || "";
-      });
+  // Worked out for BOTH reports. The Summary report used to get an EMPTY
+  // list, so every diagram after the first was injected with no heading at
+  // all - while the Summary block further down printed a bare "TURNING
+  // CIRCLE DRAWING:" and "STABILITY DRAWING:" with nothing under them. The
+  // titles and their drawings ended up in different places. The FIRST
+  // heading is still ignored in summary mode, because the template heading
+  // there is renamed to "GA VEHICLE DRAWING:" (see firstGaHeading).
+  const gaHeadings: string[] = gaImageUrls.map((_u, idx) => {
+    const m = String(gaImageNames[idx] || "").match(/^([A-Z]{3,6})__/);
+    if (m && GA_HEADINGS_BY_TAG[m[1]]) return GA_HEADINGS_BY_TAG[m[1]];
+    return GA_HEADINGS_POSITIONAL[idx] || "";
+  });
   console.log("[export actual] GA images:", gaImageUrls.length);
   console.log("[export actual] routeMapUrl:", routeMapUrl || "(none)");
 
@@ -6487,14 +6543,14 @@ export async function generateReenaDocx(options: ExportOptions): Promise<ExportR
           // after the title / observations / two summary tables.
           const pageBreak = '<w:p><w:r><w:br w:type="page"/></w:r></w:p>';
 
+          // No "TURNING CIRCLE DRAWING:" / "STABILITY DRAWING:" headings
+          // here any more. They sat in the middle of the summary with an
+          // empty paragraph under each, while the actual drawings were on
+          // their own pages further up with no title. Each diagram now
+          // carries its own heading on its own page (see gaHeadings).
           const summaryXml =
-            headingP("TURNING CIRCLE DRAWING:") +
-            spacer +
-            headingP("STABILITY DRAWING:") +
-            spacer +
             observationsBlock +
-            table1 +
-            spacer +
+            (WORK_ITEM_TABLE ? table1 + spacer : "") +
             headingP("Mitigation Recommendations for major obstacles with coordinates – proposed recommendation") +
             table2 +
             spacer +
@@ -8178,10 +8234,13 @@ export async function generateReenaDocx(options: ExportOptions): Promise<ExportR
         // wasted a line and could push the image off the page); keepNext glues
         // the heading to its drawing so they never split across pages.
         // Heading text is plain ASCII (letters/space/colon) so no escaping.
+        // Styled to match the template's OWN GA heading exactly (left, bold,
+        // 24pt, before=120/after=60). It used to be 13pt, so the first
+        // diagram's title was twice the size of every title under it.
         const gaHeadingPara = (heading: string): string =>
           heading
-            ? `<w:p><w:pPr><w:pageBreakBefore/><w:spacing w:before="0" w:after="80"/><w:keepNext/></w:pPr>` +
-              `<w:r><w:rPr><w:b/><w:sz w:val="26"/><w:szCs w:val="26"/><w:color w:val="1F2937"/></w:rPr>` +
+            ? `<w:p><w:pPr><w:pageBreakBefore/><w:spacing w:before="120" w:after="60"/><w:jc w:val="left"/><w:keepNext/></w:pPr>` +
+              `<w:r><w:rPr><w:b/><w:bCs/><w:sz w:val="48"/><w:szCs w:val="48"/><w:color w:val="1F2937"/></w:rPr>` +
               `<w:t xml:space="preserve">${heading}</w:t></w:r></w:p>`
             : "";
         // The image paragraph. When there is no heading, it carries the

@@ -66,6 +66,26 @@ export async function PUT(request: Request, context: Ctx) {
       body.summary_risk = v === "low" || v === "medium" || v === "high" ? v : null;
     }
 
+    // Self-healing location column. The points grid lets the user correct
+    // the place name the report prints in its LOCATION cell; on a schema
+    // that never had the column, add it rather than silently dropping the
+    // edit. Same on-demand ALTER pattern as summary_risk above.
+    if (Object.prototype.hasOwnProperty.call(body, "location")) {
+      if (!cols.has("location")) {
+        try {
+          await pool.query("ALTER TABLE reports ADD COLUMN location TEXT NULL");
+          cols.add("location");
+          console.log("[api/reports/:id] added reports.location column");
+        } catch (e) {
+          console.error("[api/reports/:id] location ALTER failed:", e);
+        }
+      }
+      const v = String(body.location ?? "").trim();
+      // Blank means "work it out again": the export falls back to the
+      // reverse-geocoded name once both stored values are empty.
+      body.location = v ? v : null;
+    }
+
     const allowed = [
       "route_id",
       "category",
@@ -82,6 +102,11 @@ export async function PUT(request: Request, context: Ctx) {
       "loc_lon",
       "kms",
       "km",
+      // The LOCATION cell of the report. `location` is the first value the
+      // export looks at; `resolved_location` is its reverse-geocode cache,
+      // cleared alongside so an old cached name cannot come back.
+      "location",
+      "resolved_location",
     ];
     const updates = allowed.filter((k) => cols.has(k) && Object.prototype.hasOwnProperty.call(body, k));
     if (!updates.length) {

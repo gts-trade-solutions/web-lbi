@@ -79,6 +79,28 @@ function stateName(value: unknown): string {
 
 const GMAPS_KEY = process.env.NEXT_PUBLIC_GOOGLE_MAPS_API_KEY || "";
 
+// The same list the points grid offers, so a category corrected on the map
+// stays one of the values the report and the Word export already know.
+const MAP_CATEGORY_OPTIONS = [
+  "Footpath Bridge",
+  "Low Tension Cable",
+  "High Tension Cable",
+  "Towerline Cable",
+  "Take Diversion",
+  "Towerline",
+  "Underpass Bridge",
+  "Tree Branches",
+  "Bridge",
+  "Petrol bunk",
+  "Signboard",
+  "Electric Sign Board",
+  "Camera Pole",
+  "Toll Plaza",
+  "Junction left",
+  "Bend",
+  "Junction right",
+] as const;
+
 function authHeaders(): Record<string, string> {
   const token =
     typeof window !== "undefined" ? localStorage.getItem("auth_token") : null;
@@ -263,6 +285,22 @@ export default function RouteMapPage() {
   const [playing, setPlaying] = useState(false);
   const [banner, setBanner] = useState<string>("");
   const [lightbox, setLightbox] = useState<{ url: string; reportId: string } | null>(null);
+  // Editing a point straight from its map popup, so a surveyor can correct a
+  // category or an observation without leaving the map. Never offered on a
+  // share link - that visitor is a client, with no login and read-only access.
+  const [edit, setEdit] = useState<{
+    id: string;
+    n: number;
+    category: string;
+    description: string;
+    remarks: string;
+    difficulty: ReportPoint["difficulty"];
+  } | null>(null);
+  const [editBusy, setEditBusy] = useState(false);
+  const [editErr, setEditErr] = useState<string | null>(null);
+  // Changing `points` rebuilds the map, which would otherwise drop the user
+  // back to the whole-route view. This re-opens the edited point instead.
+  const pendingFocusIdRef = useRef<string>("");
   // Carousel state for the lightbox: all photos for the open report + which
   // one is showing. Manual prev/next only — never auto-advances.
   const [lbPhotos, setLbPhotos] = useState<string[]>([]);
@@ -1347,9 +1385,74 @@ export default function RouteMapPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  // Bridge the popup's Edit button (raw HTML) to the React edit dialog.
+  useEffect(() => {
+    (window as any).__route3dEdit = (reportId: string) => {
+      const p = points.find((x) => x.id === reportId);
+      if (!p || isShare) return;
+      stopAnim();
+      infoRef.current?.close?.();
+      setEditErr(null);
+      setEdit({
+        id: p.id,
+        n: p.n,
+        category: p.category,
+        description: p.description,
+        remarks: p.remarks,
+        difficulty: p.difficulty,
+      });
+    };
+    return () => {
+      delete (window as any).__route3dEdit;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [points, isShare]);
+
+  const saveEdit = async () => {
+    if (!edit || editBusy) return;
+    setEditBusy(true);
+    setEditErr(null);
+    try {
+      const category = edit.category.trim() || "Report";
+      const description = edit.description.trim();
+      const remarks = edit.remarks.trim();
+      const difficulty = edit.difficulty;
+      const res = await fetch(`/api/reports/${encodeURIComponent(edit.id)}`, {
+        method: "PUT",
+        credentials: "include",
+        headers: { "Content-Type": "application/json", ...authHeaders() },
+        body: JSON.stringify({
+          category,
+          description,
+          remarks_action: remarks,
+          difficulty: difficulty || null,
+        }),
+      });
+      const data = await res.json().catch(() => ({} as any));
+      if (!res.ok) throw new Error(data?.error || "Failed to save the point.");
+      // Re-open this point after the map rebuilds, so the user stays put.
+      pendingFocusIdRef.current = edit.id;
+      setPoints((prev) =>
+        prev.map((p) =>
+          p.id === edit.id ? { ...p, category, description, remarks, difficulty } : p
+        )
+      );
+      setEdit(null);
+    } catch (e: any) {
+      setEditErr(e?.message || "Failed to save the point.");
+    } finally {
+      setEditBusy(false);
+    }
+  };
+
   const infoHtml = (p: ReportPoint, photoUrl: string | null) => {
     // onerror hides the image if the URL is broken — otherwise a blank
     // 150px white box is left at the bottom of the popup.
+    // Correct this point in place. Hidden on a share link (read-only client
+    // view). The handler is installed on window by the effect above.
+    const editBtn = isShare
+      ? ""
+      : `<button type="button" onclick="window.__route3dEdit && window.__route3dEdit('${p.id}')" style="margin-top:8px;width:100%;padding:7px 10px;border-radius:8px;border:1px solid #cbd5e1;background:#f8fafc;color:#0f172a;font-weight:800;font-size:12.5px;cursor:pointer;font-family:inherit">&#9999;&#65039; Edit details</button>`;
     const img = photoUrl
       ? `<img src="${photoUrl}" onclick="window.__route3dLightbox && window.__route3dLightbox('${photoUrl}','${p.id}')" onerror="this.style.display='none'" title="Click to enlarge" style="width:100%;max-width:260px;height:150px;object-fit:cover;border-radius:8px;margin-top:6px;cursor:pointer;background:#f1f5f9"/>`
       : "";
@@ -1363,6 +1466,7 @@ export default function RouteMapPage() {
         ${p.description ? `<div style="font-size:13px;font-weight:700;color:#0f172a;margin-top:6px"><b>Observation:</b> ${escapeHtml(p.description)}</div>` : ""}
         ${p.remarks ? `<div style="font-size:13px;font-weight:700;color:#0f172a;margin-top:4px"><b>Remarks / Action:</b> ${escapeHtml(p.remarks)}</div>` : ""}
         <div style="font-size:11px;color:#64748b;margin-top:6px">${formatNePair(p.lat, p.lng)}</div>
+        ${editBtn}
         ${img}
       </div>`;
   };
@@ -1582,6 +1686,15 @@ export default function RouteMapPage() {
           setRouteHint("Most of the route follows roads; a few sections with no drivable road are shown straight.");
         } else {
           setRouteHint(null);
+        }
+        // A point was just edited: the `points` change rebuilt this map, so
+        // re-open that point instead of leaving the user at the whole-route
+        // view they never asked to go back to.
+        const refocusId = pendingFocusIdRef.current;
+        if (refocusId) {
+          pendingFocusIdRef.current = "";
+          const ri = points.findIndex((p) => p.id === refocusId);
+          if (ri >= 0) focus(ri);
         }
         setReady(true);
       } catch (e: any) {
@@ -2327,6 +2440,101 @@ export default function RouteMapPage() {
           </div>
         );
       })()}
+
+      {edit && !isShare && (
+        <div style={styles.modalOverlay} onClick={() => (editBusy ? null : setEdit(null))}>
+          <div
+            style={{ ...styles.modalCard, maxWidth: 520 }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div style={styles.modalTitle}>{`\u270F\uFE0F Edit point ${edit.n}`}</div>
+            <div style={styles.modalSub}>
+              Saved straight to the report, so the points list, the Word export and
+              any share link you have already sent all show the correction.
+            </div>
+
+            <label style={styles.modalLabel}>Category</label>
+            <select
+              value={
+                (MAP_CATEGORY_OPTIONS as readonly string[]).includes(edit.category)
+                  ? edit.category
+                  : "__other__"
+              }
+              onChange={(e) =>
+                setEdit((d) =>
+                  d ? { ...d, category: e.target.value === "__other__" ? "" : e.target.value } : d
+                )
+              }
+              style={{ ...styles.modalInput, cursor: "pointer" }}
+            >
+              {MAP_CATEGORY_OPTIONS.map((c) => (
+                <option key={c} value={c}>
+                  {c}
+                </option>
+              ))}
+              <option value="__other__">Other (type it below)</option>
+            </select>
+            {!(MAP_CATEGORY_OPTIONS as readonly string[]).includes(edit.category) && (
+              <input
+                autoFocus
+                value={edit.category}
+                placeholder="Type the category"
+                onChange={(e) => setEdit((d) => (d ? { ...d, category: e.target.value } : d))}
+                style={{ ...styles.modalInput, marginTop: 8 }}
+              />
+            )}
+
+            <label style={styles.modalLabel}>Observation</label>
+            <textarea
+              value={edit.description}
+              rows={3}
+              placeholder="e.g. Width 5.5, height no restriction"
+              onChange={(e) => setEdit((d) => (d ? { ...d, description: e.target.value } : d))}
+              style={{ ...styles.modalInput, resize: "vertical", lineHeight: 1.45, fontFamily: "inherit" }}
+            />
+
+            <label style={styles.modalLabel}>Remarks / Action</label>
+            <textarea
+              value={edit.remarks}
+              rows={2}
+              placeholder="What needs doing at this point"
+              onChange={(e) => setEdit((d) => (d ? { ...d, remarks: e.target.value } : d))}
+              style={{ ...styles.modalInput, resize: "vertical", lineHeight: 1.45, fontFamily: "inherit" }}
+            />
+
+            <label style={styles.modalLabel}>Route difficulty (the pin colour)</label>
+            <select
+              value={edit.difficulty}
+              onChange={(e) =>
+                setEdit((d) =>
+                  d ? { ...d, difficulty: e.target.value as ReportPoint["difficulty"] } : d
+                )
+              }
+              style={{ ...styles.modalInput, cursor: "pointer" }}
+            >
+              <option value="green">{"\uD83D\uDFE2 Green"}</option>
+              <option value="yellow">{"\uD83D\uDFE1 Yellow"}</option>
+              <option value="red">{"\uD83D\uDD34 Red"}</option>
+              <option value="">Not set</option>
+            </select>
+
+            {editErr ? <div style={styles.modalErr}>{editErr}</div> : null}
+
+            <div style={styles.modalActions}>
+              <button
+                style={styles.modalCancel}
+                onClick={() => setEdit(null)}
+                disabled={editBusy}
+              >
+                Cancel
+              </button>
+              <button style={styles.modalCreate} onClick={saveEdit} disabled={editBusy}>
+                {editBusy ? "Saving\u2026" : "Save"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {shareOpen && !isShare && (
         <div style={styles.modalOverlay} onClick={resetShareDialog}>

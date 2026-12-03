@@ -65,6 +65,13 @@ type ReportRow = {
   // present depending on where the point came from (mobile capture / import).
   kms?: number | string | null;
   km?: number | string | null;
+  // The place name printed in the report's LOCATION cell. Several columns
+  // can carry it depending on where the point came from; the export reads
+  // them in this order and so does rowLocation() below.
+  location?: string | null;
+  address?: string | null;
+  resolved_location?: string | null;
+  location_name?: string | null;
 };
 
 type WatermarkOpts = { enabled: boolean; text: string };
@@ -125,6 +132,17 @@ function ownKm(r: ReportRow): number {
 // like 0.41000000000000003 (0.19 + 0.22), which is what the raw number renders
 // as. Chainage is only meaningful to the metre, and the Word report already
 // prints 2 decimals, so show 2 here too.
+// The place name this point shows in the report's LOCATION cell. Mirrors
+// getExistingLocation() in lib/reenaTemplateExport.ts so the grid shows the
+// same text the document will. Empty means the export reverse-geocodes one.
+function rowLocation(r: ReportRow): string {
+  for (const c of [r.location, r.address, r.resolved_location, r.location_name]) {
+    const s = String(c ?? "").trim();
+    if (s) return s;
+  }
+  return "";
+}
+
 function fmtKm(n: number): string {
   return Number.isFinite(n) ? (Math.round(n * 100) / 100).toFixed(2) : "";
 }
@@ -730,6 +748,31 @@ const MIN_GAP = 1;
 
 
 // ✅ Category options for new report creation (dropdown + custom)
+// The Conclusion editor's toolbar. Deliberately limited to the formatting the
+// Word export can actually render (see conclusionHtmlToOoxml in
+// lib/reenaTemplateExport.ts) - a font-size or colour button would look like
+// it worked in the box and then vanish from the document.
+const CONCLUSION_TOOLS: Array<
+  { sep: true } | { cmd: string; label: string; title: string; style?: "b" | "i" | "u" | "s" }
+> = [
+  { cmd: "bold", label: "B", title: "Bold (Ctrl+B)", style: "b" },
+  { cmd: "italic", label: "I", title: "Italic (Ctrl+I)", style: "i" },
+  { cmd: "underline", label: "U", title: "Underline (Ctrl+U)", style: "u" },
+  { cmd: "strikeThrough", label: "S", title: "Strikethrough", style: "s" },
+  { sep: true },
+  { cmd: "insertUnorderedList", label: "• List", title: "Bulleted list" },
+  { cmd: "insertOrderedList", label: "1. List", title: "Numbered list" },
+  { sep: true },
+  { cmd: "justifyLeft", label: "\u2261\u2190", title: "Align left" },
+  { cmd: "justifyCenter", label: "\u2261", title: "Centre" },
+  { cmd: "justifyRight", label: "\u2192\u2261", title: "Align right" },
+  { cmd: "justifyFull", label: "\u2261\u2261", title: "Justify" },
+  { sep: true },
+  { cmd: "removeFormat", label: "\u2715 Format", title: "Clear formatting" },
+  { cmd: "undo", label: "\u21B6", title: "Undo (Ctrl+Z)" },
+  { cmd: "redo", label: "\u21B7", title: "Redo (Ctrl+Y)" },
+];
+
 const CATEGORY_OPTIONS = [
   "Footpath Bridge",
   "Low Tension Cable",
@@ -1770,6 +1813,37 @@ export default function ProjectReportsPage() {
   const [coordLatVal, setCoordLatVal] = useState<string>("");
   const [coordLonVal, setCoordLonVal] = useState<string>("");
   const [coordSaving, setCoordSaving] = useState(false);
+  // Inline edit of the point's place name, straight from the grid.
+  const [locEditId, setLocEditId] = useState<string>("");
+  const [locEditVal, setLocEditVal] = useState<string>("");
+  const [locSaving, setLocSaving] = useState(false);
+
+  const saveInlineLocation = async (r: ReportRow) => {
+    const name = locEditVal.trim();
+    try {
+      setLocSaving(true);
+      // resolved_location is the export's reverse-geocode cache. Clearing
+      // it with the same save stops an old cached name reappearing, and
+      // lets a BLANK entry mean "geocode it again".
+      await apiRequestJson(`/api/reports/${encodeURIComponent(r.id)}`, {
+        method: "PUT",
+        body: JSON.stringify({ location: name || null, resolved_location: null }),
+      });
+      setReports((prev) =>
+        prev.map((x) =>
+          x.id === r.id
+            ? { ...x, location: name || null, resolved_location: null }
+            : x
+        )
+      );
+      setLocEditId("");
+    } catch (e: any) {
+      toast(e?.message || "Could not save the location");
+    } finally {
+      setLocSaving(false);
+    }
+  };
+
   const saveInlineCoord = async (r: ReportRow) => {
     const latRaw = coordLatVal.trim();
     const lonRaw = coordLonVal.trim();
@@ -4558,7 +4632,7 @@ export default function ProjectReportsPage() {
                       </label>
                     </th>
                     <th className="col-id" style={styles.th}>
-                      NE Coordinates
+                      NE Coordinates &amp; Location
                     </th>
                     <th className="col-cat" style={styles.th}>
                       Category
@@ -4762,6 +4836,78 @@ export default function ProjectReportsPage() {
                                   <span>{lat == null ? "N —" : formatNeLat(lat)}</span>
                                   <span>{lon == null ? "E —" : formatNeLon(lon)}</span>
                                   <span style={{ fontSize: 11, color: "#1570EF", fontWeight: 800 }}>✏️ edit</span>
+                                </div>
+                              );
+                            })()}
+
+                            {/* The place name the report prints in its LOCATION
+                                cell. Blank = the export reverse-geocodes one. */}
+                            {(() => {
+                              const place = rowLocation(r);
+                              if (locEditId === r.id) {
+                                return (
+                                  <div
+                                    data-no-drag
+                                    style={{ display: "flex", flexDirection: "column", gap: 4, marginTop: 6 }}
+                                    onClick={(e) => e.stopPropagation()}
+                                  >
+                                    <input
+                                      autoFocus
+                                      value={locEditVal}
+                                      placeholder="e.g. Ennore Port, Tamil Nadu"
+                                      onChange={(e) => setLocEditVal(e.target.value)}
+                                      onKeyDown={(e) => {
+                                        if (e.key === "Enter") saveInlineLocation(r);
+                                        if (e.key === "Escape") setLocEditId("");
+                                      }}
+                                      style={{ width: "100%", boxSizing: "border-box", height: 26, borderRadius: 7, border: "1px solid #D0D5DD", padding: "0 6px", fontWeight: 700, fontSize: 12, outline: "none" }}
+                                    />
+                                    <div style={{ display: "flex", gap: 4 }}>
+                                      <button
+                                        type="button"
+                                        onClick={() => saveInlineLocation(r)}
+                                        disabled={locSaving}
+                                        title="Save the location"
+                                        style={{ height: 26, padding: "0 8px", borderRadius: 7, border: "none", background: "#12B76A", color: "#fff", fontWeight: 900, cursor: "pointer", fontSize: 12 }}
+                                      >
+                                        {locSaving ? "…" : "✓ Save"}
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() => setLocEditId("")}
+                                        title="Cancel"
+                                        style={{ height: 26, padding: "0 8px", borderRadius: 7, border: "1px solid #D0D5DD", background: "#fff", color: "#475467", fontWeight: 900, cursor: "pointer", fontSize: 12 }}
+                                      >
+                                        ✕
+                                      </button>
+                                    </div>
+                                  </div>
+                                );
+                              }
+                              return (
+                                <div
+                                  data-no-drag
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    setLocEditId(r.id);
+                                    setLocEditVal(place);
+                                  }}
+                                  title={
+                                    place
+                                      ? "The place name this point shows in the report. Click to change it."
+                                      : "No place name stored — the report works one out from the GPS. Click to set your own."
+                                  }
+                                  style={{
+                                    marginTop: 6,
+                                    cursor: "pointer",
+                                    fontSize: 11.5,
+                                    fontWeight: 700,
+                                    color: place ? "#475467" : "#98A2B3",
+                                    lineHeight: 1.35,
+                                  }}
+                                >
+                                  📍 {place || "Set location"}{" "}
+                                  <span style={{ fontSize: 11, opacity: 0.6 }}>✏️</span>
                                 </div>
                               );
                             })()}
@@ -7847,6 +7993,33 @@ function RouteSetupModal({
   // The editable box is uncontrolled (contentEditable) so typing never loses the
   // caret; we read its innerHTML from this ref when saving.
   const conclusionRef = useRef<HTMLDivElement | null>(null);
+
+  // Apply a toolbar command to the current selection in the Conclusion box.
+  // document.execCommand is the only API a plain contentEditable has for
+  // this; it is deprecated but every browser still implements it, and it is
+  // what a lightweight in-page editor uses.
+  const runConclusionCmd = (cmd: string) => {
+    const el = conclusionRef.current;
+    if (!el) return;
+    el.focus();
+    try {
+      // false = emit <b>/<i>/<u> TAGS rather than <span style>. The export
+      // reads tags; a styled span would be stripped and the formatting lost.
+      document.execCommand("styleWithCSS", false, "false");
+    } catch {
+      /* not supported - the tags are the default anyway */
+    }
+    try {
+      document.execCommand(cmd, false);
+    } catch {
+      /* a command the browser refuses is a no-op, never a crash */
+    }
+    // Deliberately NOT setConclusionHtml here: the box renders from that
+    // state via dangerouslySetInnerHTML, so writing it back mid-edit would
+    // re-set innerHTML and throw the caret to the start. onBlur captures the
+    // html, and the save reads conclusionRef.current.innerHTML directly.
+    if (!conclusionTouched) setConclusionTouched(true);
+  };
   // True once the user has typed in the Conclusion (or a saved one was loaded):
   // From→To changes then no longer overwrite it.
   const [conclusionTouched, setConclusionTouched] = useState(false);
@@ -9028,9 +9201,72 @@ function RouteSetupModal({
             </div>
             <div style={styles.modalNote}>
               Starts from the standard RACE certification (auto-filled with{" "}
-              <b>{fromLabel || "[From]"} → {toLabel || "[To]"}</b>). <b>Click in the box
-              below and edit it like a document</b> — change wording, add or remove lines.
-              Your text is saved with the report.
+              <b>{fromLabel || "[From]"} → {toLabel || "[To]"}</b>). <b>Edit it like a Word
+              document</b> — select text and use the buttons below for bold, italic,
+              underline, lists and alignment. Everything on this toolbar comes out the
+              same way in the Word and PDF report.
+            </div>
+
+            {/* Word-style toolbar. Every button here is formatting the export
+                renders, so what you see is what the report gets. */}
+            <div
+              style={{
+                display: "flex",
+                flexWrap: "wrap",
+                gap: 4,
+                alignItems: "center",
+                border: "1px solid #D0D5DD",
+                borderBottom: "none",
+                borderRadius: "16px 16px 0 0",
+                // The step is a grid with gap 8; pull the toolbar flush onto the box.
+                marginBottom: -8,
+                background: "#F9FAFB",
+                padding: "7px 10px",
+              }}
+            >
+              {CONCLUSION_TOOLS.map((t, i) =>
+                "sep" in t ? (
+                  <span
+                    key={`sep${i}`}
+                    style={{ width: 1, alignSelf: "stretch", background: "#E5E7EB", margin: "0 5px" }}
+                  />
+                ) : (
+                  <button
+                    key={t.cmd}
+                    type="button"
+                    title={t.title}
+                    aria-label={t.title}
+                    // onMouseDown + preventDefault: a plain onClick would move
+                    // focus to the button first and the browser would drop the
+                    // text selection the command is supposed to act on.
+                    onMouseDown={(e) => {
+                      e.preventDefault();
+                      runConclusionCmd(t.cmd);
+                    }}
+                    style={{
+                      minWidth: 32,
+                      padding: "4px 8px",
+                      borderRadius: 8,
+                      border: "1px solid #E5E7EB",
+                      background: "#fff",
+                      color: "#344054",
+                      fontSize: 13,
+                      fontWeight: t.style === "b" ? 900 : 700,
+                      fontStyle: t.style === "i" ? "italic" : "normal",
+                      textDecoration:
+                        t.style === "u"
+                          ? "underline"
+                          : t.style === "s"
+                            ? "line-through"
+                            : "none",
+                      cursor: "pointer",
+                      lineHeight: 1.4,
+                    }}
+                  >
+                    {t.label}
+                  </button>
+                )
+              )}
             </div>
             <div
               ref={conclusionRef}
@@ -9046,7 +9282,7 @@ function RouteSetupModal({
               }}
               style={{
                 border: "1px solid #D0D5DD",
-                borderRadius: 16,
+                borderRadius: "0 0 16px 16px",
                 background: "#fff",
                 padding: 16,
                 maxHeight: 360,
