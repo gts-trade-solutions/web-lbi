@@ -35,10 +35,48 @@ type MapLibreModule = typeof import("maplibre-gl");
 
 let mlPromise: Promise<MapLibreModule> | null = null;
 
-/** Load the library once per page. */
+/**
+ * Load the library once per page, and make sure it can start its worker.
+ *
+ * MapLibre v6 works out where its worker lives from its own
+ * `import.meta.url`. Next/webpack inlines that as the BUILD MACHINE'S FILE
+ * PATH ("/C:/Users/.../maplibre-gl.mjs"), which MapLibre then rejects with
+ * `if (!/^https?:/.test(t)) return ""`. getWorkerUrl() comes back empty,
+ * `new Worker("")` fails, and the worker never starts.
+ *
+ * Raster tiles and DOM markers do not need the worker, so the imagery and
+ * the pins looked perfectly healthy — but GeoJSON is TILED IN THE WORKER,
+ * so every GeoJSON source rendered nothing. That is the whole reason the
+ * route line never appeared while everything else did.
+ *
+ * scripts/copy-maplibre-worker.mjs puts the matching worker in public/ on
+ * every build; this points MapLibre at it.
+ */
 export function loadMapLibre(): Promise<MapLibreModule> {
   if (!mlPromise) {
-    mlPromise = import("maplibre-gl").then((m) => (m as any).default ?? m);
+    mlPromise = import("maplibre-gl").then((m) => {
+      const ml = ((m as any).default ?? m) as MapLibreModule;
+      try {
+        const api = ml as unknown as {
+          getWorkerUrl?: () => string;
+          setWorkerUrl?: (u: string) => void;
+        };
+        const current = typeof api.getWorkerUrl === "function" ? api.getWorkerUrl() : "";
+        // Only step in when the bundler left it unusable; a build that
+        // resolved a real http(s) url is left alone.
+        if (!/^https?:/i.test(current || "") && typeof api.setWorkerUrl === "function") {
+          const url = new URL(
+            "/maplibre-gl-worker.mjs",
+            window.location.origin
+          ).href;
+          api.setWorkerUrl(url);
+          console.log("[routemap] worker url set to", url, "(was", JSON.stringify(current) + ")");
+        }
+      } catch (err) {
+        console.warn("[routemap] could not set the worker url:", err);
+      }
+      return ml;
+    });
   }
   return mlPromise;
 }
@@ -394,7 +432,13 @@ export class RouteMap {
   constructor(
     ml: MapLibreModule,
     container: HTMLElement,
-    opts: { center: LatLng; zoom: number; kind?: MapKind }
+    opts: {
+      center: LatLng;
+      zoom: number;
+      kind?: MapKind;
+      /** MapLibre reports source, tile and worker failures here. */
+      onError?: (message: string) => void;
+    }
   ) {
     this.ml = ml;
     this.kind = opts.kind || "satellite";
@@ -408,6 +452,19 @@ export class RouteMap {
       // make the pins and the drawn line harder to read.
       pitchWithRotate: false,
       dragRotate: false,
+    });
+    // MapLibre reports a failed source, tile or worker through `error` and
+    // nowhere else. Ignoring it is how a GeoJSON source that never parsed
+    // looked identical to one that was never added: raster tiles and DOM
+    // markers carry on regardless, and only the line is missing.
+    this.raw.on("error", (e: { error?: { message?: string } }) => {
+      const msg = e?.error?.message || "unknown map error";
+      console.error("[routemap] maplibre:", msg, e);
+      try {
+        opts.onError?.(msg);
+      } catch {
+        /* reporting must never throw */
+      }
     });
     this.raw.touchZoomRotate?.disableRotation?.();
     this.raw.addControl(new ml.NavigationControl({ showCompass: false }), "top-right");

@@ -264,6 +264,9 @@ export default function RouteMapPage() {
   const [error, setError] = useState<string | null>(null);
   const [mapError, setMapError] = useState<string | null>(null);
   const [routeHint, setRouteHint] = useState<string | null>(null);
+  // What the map itself reports, shown on screen rather than only in the
+  // console - the people hitting these problems send screenshots.
+  const [mapDiag, setMapDiag] = useState<string>("");
   const [ready, setReady] = useState(false);
   const [current, setCurrent] = useState<number>(-1);
   const [playing, setPlaying] = useState(false);
@@ -1038,6 +1041,7 @@ export default function RouteMapPage() {
           center: bounds.getCenter(),
           zoom: 10,
           kind: mapKindRef.current,
+          onError: (msg) => setMapDiag((prev) => prev || `map error: ${msg}`),
         });
         created = map;
         // Layers (the route line) can only be added once the style is in.
@@ -1200,14 +1204,33 @@ export default function RouteMapPage() {
         // What actually ended up on the map. If the route is missing after
         // all this, these two numbers say whether the layers were added and
         // whether anything else is sitting on top of them.
+        // What actually ended up on the map, on screen as well as in the
+        // console: canvases > 1 means maps are stacking, no route layers
+        // means they were never added, and a feature count of 0 means the
+        // source has the layers but no geometry.
+        const canvases = containerRef.current?.querySelectorAll("canvas").length ?? 0;
+        const routeLayers = (map.raw.getStyle()?.layers || [])
+          .map((l: { id: string }) => l.id)
+          .filter((id: string) => id.startsWith("line-") || id.startsWith("arrow-"));
+        let lineCoords = 0;
+        try {
+          const src: any = map.raw.getSource("line-route-main");
+          const data = src?._data ?? src?.serialize?.()?.data;
+          lineCoords = data?.geometry?.coordinates?.length ?? 0;
+        } catch {
+          /* best effort */
+        }
         console.log("[routemap] layers after draw", {
-          canvases: containerRef.current?.querySelectorAll("canvas").length ?? 0,
-          routeLayers: map.raw
-            .getStyle()
-            ?.layers?.map((l: { id: string }) => l.id)
-            .filter((id: string) => id.startsWith("line-") || id.startsWith("arrow-")),
+          canvases,
+          routeLayers,
+          lineCoords,
           allLayers: map.raw.getStyle()?.layers?.length ?? 0,
         });
+        setMapDiag(
+          (prev) =>
+            prev ||
+            `canvases ${canvases} · route layers ${routeLayers.length} · line points ${lineCoords} · path ${routeInfo.road ? "roads" : "straight"}`
+        );
 
         // Explain a straight route when it happens. Roads come from Google when
         // its billing is on, otherwise from the free OpenRouteService proxy.
@@ -1483,6 +1506,30 @@ export default function RouteMapPage() {
 
           {ready && banner ? (
             <div style={styles.banner}>{banner}</div>
+          ) : null}
+
+          {/* Map self-report. Authored view only — a client on a share
+              link should never see this. Remove once the route line is
+              confirmed working in the field. */}
+          {!isShare && mapDiag ? (
+            <div
+              style={{
+                position: "absolute",
+                left: 10,
+                bottom: 86,
+                zIndex: 5,
+                background: "rgba(2,6,23,0.82)",
+                color: "#e2e8f0",
+                border: "1px solid rgba(148,163,184,0.35)",
+                borderRadius: 8,
+                padding: "6px 10px",
+                fontSize: 12,
+                fontWeight: 700,
+                maxWidth: "min(92vw, 640px)",
+              }}
+            >
+              🛈 {mapDiag}
+            </div>
           ) : null}
 
           {ready && routeHint ? (

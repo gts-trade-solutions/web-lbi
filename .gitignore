@@ -47,3 +47,7 @@ env.bak.txt
 
 # Finalized reports stored on disk when S3 is unavailable (local dev / fallback)
 .uploads/
+
+# Copied from node_modules by scripts/copy-maplibre-worker.mjs on every build,
+# so it always matches the installed maplibre-gl version.
+/public/maplibre-gl-worker.mjs
