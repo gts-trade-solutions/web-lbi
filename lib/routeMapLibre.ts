@@ -1,0 +1,440 @@
+"use client";
+
+/**
+ * The route map, on MapLibre GL instead of Google Maps.
+ *
+ * Google rejected the key on the live host (billing / referrer), and a map
+ * that needs a paid, correctly-configured key to show anything at all is a
+ * liability for a survey tool. MapLibre is MIT-licensed and the tiles below
+ * need NO key, so the page works the moment it is deployed.
+ *
+ * This is deliberately a thin adapter rather than a rewrite of the page: it
+ * exposes the handful of calls the route map actually made on Google
+ * (setCenter / setZoom / panTo / panBy / fitBounds, a marker, a popup, a
+ * polyline), so the tour animation, the pins and the info window keep their
+ * existing logic and only the map underneath changes.
+ *
+ * Tiles: Esri's World Imagery, with their boundaries-and-places layer on top
+ * for the "hybrid" look Google's `mapTypeId: "hybrid"` gave. Both are plain
+ * raster tile services, so the style needs no glyph or sprite server either -
+ * the direction arrows along the route are drawn into a canvas here and
+ * registered with `addImage`.
+ */
+
+import type {
+  Map as MlMap,
+  Marker as MlMarker,
+  Popup as MlPopup,
+  StyleSpecification,
+} from "maplibre-gl";
+
+export type LatLng = { lat: number; lng: number };
+export type MapKind = "satellite" | "streets";
+
+type MapLibreModule = typeof import("maplibre-gl");
+
+let mlPromise: Promise<MapLibreModule> | null = null;
+
+/** Load the library once per page. */
+export function loadMapLibre(): Promise<MapLibreModule> {
+  if (!mlPromise) {
+    mlPromise = import("maplibre-gl").then((m) => (m as any).default ?? m);
+  }
+  return mlPromise;
+}
+
+const ESRI_ATTR =
+  'Imagery &copy; <a href="https://www.esri.com/">Esri</a>, Maxar, Earthstar Geographics';
+const OSM_ATTR = '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>';
+
+const IMAGERY_URL =
+  "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}";
+const LABELS_URL =
+  "https://server.arcgisonline.com/ArcGIS/rest/services/Reference/World_Boundaries_and_Places/MapServer/tile/{z}/{y}/{x}";
+const STREETS_URL =
+  "https://server.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/{z}/{y}/{x}";
+
+/** A raster-only style — no glyph or sprite server needed. */
+export function styleFor(kind: MapKind): StyleSpecification {
+  if (kind === "streets") {
+    return {
+      version: 8,
+      sources: {
+        base: {
+          type: "raster",
+          tiles: [STREETS_URL],
+          tileSize: 256,
+          maxzoom: 19,
+          attribution: ESRI_ATTR + ", " + OSM_ATTR,
+        },
+      },
+      layers: [
+        { id: "bg", type: "background", paint: { "background-color": "#0f1e2b" } },
+        { id: "base", type: "raster", source: "base" },
+      ],
+    } as StyleSpecification;
+  }
+  return {
+    version: 8,
+    sources: {
+      imagery: {
+        type: "raster",
+        tiles: [IMAGERY_URL],
+        tileSize: 256,
+        maxzoom: 19,
+        attribution: ESRI_ATTR,
+      },
+      labels: {
+        type: "raster",
+        tiles: [LABELS_URL],
+        tileSize: 256,
+        maxzoom: 19,
+      },
+    },
+    layers: [
+      // A dark backdrop while imagery tiles load, instead of a white flash —
+      // the same reason the Google map set backgroundColor.
+      { id: "bg", type: "background", paint: { "background-color": "#0f1e2b" } },
+      { id: "imagery", type: "raster", source: "imagery" },
+      { id: "labels", type: "raster", source: "labels", paint: { "raster-opacity": 0.95 } },
+    ],
+  } as StyleSpecification;
+}
+
+/** Google-shaped bounds, so the page's `bounds.extend(...)` calls still read the same. */
+export class Bounds {
+  private minLat = Infinity;
+  private maxLat = -Infinity;
+  private minLng = Infinity;
+  private maxLng = -Infinity;
+
+  extend(p: LatLng): this {
+    if (!Number.isFinite(p?.lat) || !Number.isFinite(p?.lng)) return this;
+    if (p.lat < this.minLat) this.minLat = p.lat;
+    if (p.lat > this.maxLat) this.maxLat = p.lat;
+    if (p.lng < this.minLng) this.minLng = p.lng;
+    if (p.lng > this.maxLng) this.maxLng = p.lng;
+    return this;
+  }
+
+  isEmpty(): boolean {
+    return !Number.isFinite(this.minLat) || !Number.isFinite(this.minLng);
+  }
+
+  getCenter(): LatLng {
+    if (this.isEmpty()) return { lat: 0, lng: 0 };
+    return { lat: (this.minLat + this.maxLat) / 2, lng: (this.minLng + this.maxLng) / 2 };
+  }
+
+  toArray(): [[number, number], [number, number]] {
+    return [
+      [this.minLng, this.minLat],
+      [this.maxLng, this.maxLat],
+    ];
+  }
+}
+
+/** Draw the repeating direction arrow once and hand it to the style. */
+function addArrowImage(map: MlMap): void {
+  if (map.hasImage("route-arrow")) return;
+  const S = 24;
+  const c = document.createElement("canvas");
+  c.width = S;
+  c.height = S;
+  const ctx = c.getContext("2d");
+  if (!ctx) return;
+  ctx.clearRect(0, 0, S, S);
+  ctx.beginPath();
+  ctx.moveTo(S * 0.3, S * 0.18);
+  ctx.lineTo(S * 0.78, S * 0.5);
+  ctx.lineTo(S * 0.3, S * 0.82);
+  ctx.closePath();
+  ctx.fillStyle = "#ffffff";
+  ctx.fill();
+  ctx.lineWidth = 2;
+  ctx.strokeStyle = "#0b3d91";
+  ctx.stroke();
+  const data = ctx.getImageData(0, 0, S, S);
+  map.addImage("route-arrow", { width: S, height: S, data: new Uint8Array(data.data.buffer) });
+}
+
+/**
+ * One route line. Stands in for google.maps.Polyline: the animation calls
+ * `setPath` on every frame and `setMap(null)` to clear, so both are kept.
+ */
+export class RouteLine {
+  private map: MlMap;
+  private id: string;
+  private removed = false;
+
+  constructor(
+    map: MlMap,
+    opts: { color: string; width: number; id: string; arrows?: boolean }
+  ) {
+    this.map = map;
+    this.id = opts.id;
+    const srcId = `line-${this.id}`;
+    if (!map.getSource(srcId)) {
+      map.addSource(srcId, {
+        type: "geojson",
+        data: { type: "Feature", properties: {}, geometry: { type: "LineString", coordinates: [] } },
+      });
+    }
+    if (!map.getLayer(srcId)) {
+      map.addLayer({
+        id: srcId,
+        type: "line",
+        source: srcId,
+        layout: { "line-cap": "round", "line-join": "round" },
+        paint: { "line-color": opts.color, "line-width": opts.width },
+      });
+    }
+    if (opts.arrows) {
+      addArrowImage(map);
+      const arrowId = `arrow-${this.id}`;
+      if (map.hasImage("route-arrow") && !map.getLayer(arrowId)) {
+        map.addLayer({
+          id: arrowId,
+          type: "symbol",
+          source: srcId,
+          layout: {
+            "symbol-placement": "line",
+            "symbol-spacing": 90,
+            "icon-image": "route-arrow",
+            "icon-size": 0.6,
+            "icon-rotation-alignment": "map",
+            "icon-allow-overlap": true,
+            "icon-ignore-placement": true,
+          },
+        });
+      }
+    }
+  }
+
+  setPath(points: LatLng[]): void {
+    if (this.removed) return;
+    const src = this.map.getSource(`line-${this.id}`) as
+      | { setData: (d: unknown) => void }
+      | undefined;
+    if (!src || typeof src.setData !== "function") return;
+    src.setData({
+      type: "Feature",
+      properties: {},
+      geometry: {
+        type: "LineString",
+        coordinates: points.map((p) => [p.lng, p.lat]),
+      },
+    });
+  }
+
+  /** `setMap(null)` removes it, matching the call the animation already makes. */
+  setMap(target: unknown): void {
+    if (target !== null || this.removed) return;
+    this.removed = true;
+    const srcId = `line-${this.id}`;
+    try {
+      if (this.map.getLayer(`arrow-${this.id}`)) this.map.removeLayer(`arrow-${this.id}`);
+      if (this.map.getLayer(srcId)) this.map.removeLayer(srcId);
+      if (this.map.getSource(srcId)) this.map.removeSource(srcId);
+    } catch {
+      /* style already torn down */
+    }
+  }
+}
+
+/**
+ * A numbered pin. Google took an SVG data-url in `icon`; MapLibre takes a DOM
+ * element, which is simpler — the same SVG markup goes straight in.
+ */
+export class Pin {
+  readonly marker: MlMarker;
+  readonly el: HTMLDivElement;
+
+  constructor(
+    ml: MapLibreModule,
+    map: MlMap,
+    position: LatLng,
+    svg: string,
+    opts: { title?: string; anchorY: number; big?: boolean }
+  ) {
+    const el = document.createElement("div");
+    el.innerHTML = svg;
+    el.style.cursor = "pointer";
+    el.style.lineHeight = "0";
+    if (opts.title) el.title = opts.title;
+    // Google anchored the icon at the circle's centre, not the image's; the
+    // marker offset reproduces that so the pin sits ON its coordinate.
+    this.el = el;
+    this.marker = new ml.Marker({
+      element: el,
+      anchor: "top-left",
+      offset: [0, 0],
+    })
+      .setLngLat([position.lng, position.lat])
+      .addTo(map);
+    // Centre the circle on the point: shift left by half the image and up by
+    // the circle's centre line.
+    el.style.transform = `translate(-50%, -${opts.anchorY}px)`;
+    el.style.position = "relative";
+    if (opts.big) el.style.zIndex = "1000";
+  }
+
+  /** The difficulty filter hides pins rather than removing them. */
+  setVisible(show: boolean): void {
+    this.el.style.display = show ? "" : "none";
+  }
+
+  onClick(fn: () => void): void {
+    this.el.addEventListener("click", (e) => {
+      e.stopPropagation();
+      fn();
+    });
+  }
+
+  getLngLat(): LatLng {
+    const ll = this.marker.getLngLat();
+    return { lat: ll.lat, lng: ll.lng };
+  }
+
+  remove(): void {
+    try {
+      this.marker.remove();
+    } catch {
+      /* already gone */
+    }
+  }
+}
+
+/** Stands in for google.maps.InfoWindow (setContent / open / close). */
+export class InfoPopup {
+  private popup: MlPopup;
+  private html = "";
+  private at: LatLng | null = null;
+  private map: MlMap | null = null;
+
+  constructor(ml: MapLibreModule) {
+    this.popup = new ml.Popup({
+      closeButton: true,
+      closeOnClick: false,
+      maxWidth: "320px",
+      // Google's disableAutoPan — opening a popup must not shove the camera.
+      focusAfterOpen: false,
+      anchor: "bottom",
+      offset: 18,
+    });
+  }
+
+  setContent(html: string): void {
+    this.html = html;
+    this.popup.setHTML(html);
+  }
+
+  /** `open(map, pin)` mirrors the Google call; the pin gives the anchor point. */
+  open(map: MlMap, pin?: Pin | null, fallback?: LatLng | null): void {
+    const at = pin ? pin.getLngLat() : fallback;
+    if (!at) return;
+    this.map = map;
+    this.at = at;
+    this.popup.setLngLat([at.lng, at.lat]).setHTML(this.html).addTo(map);
+  }
+
+  close(): void {
+    try {
+      this.popup.remove();
+    } catch {
+      /* not open */
+    }
+  }
+}
+
+/**
+ * The map itself, with the Google-shaped camera calls the page already makes.
+ */
+export class RouteMap {
+  readonly raw: MlMap;
+  private ml: MapLibreModule;
+  private kind: MapKind;
+
+  constructor(
+    ml: MapLibreModule,
+    container: HTMLElement,
+    opts: { center: LatLng; zoom: number; kind?: MapKind }
+  ) {
+    this.ml = ml;
+    this.kind = opts.kind || "satellite";
+    this.raw = new ml.Map({
+      container,
+      style: styleFor(this.kind),
+      center: [opts.center.lng, opts.center.lat],
+      zoom: opts.zoom,
+      attributionControl: { compact: true },
+      // The survey tour drives the camera itself; a rotated/tilted map would
+      // make the pins and the drawn line harder to read.
+      pitchWithRotate: false,
+      dragRotate: false,
+    });
+    this.raw.touchZoomRotate?.disableRotation?.();
+    this.raw.addControl(new ml.NavigationControl({ showCompass: false }), "top-right");
+    this.raw.addControl(new ml.FullscreenControl(), "top-right");
+  }
+
+  /** Resolves once the style is in and layers may be added. */
+  whenReady(): Promise<void> {
+    if (this.raw.isStyleLoaded()) return Promise.resolve();
+    return new Promise((resolve) => this.raw.once("load", () => resolve()));
+  }
+
+  setCenter(p: LatLng): void {
+    this.raw.setCenter([p.lng, p.lat]);
+  }
+
+  setZoom(z: number): void {
+    this.raw.setZoom(z);
+  }
+
+  getZoom(): number {
+    return this.raw.getZoom();
+  }
+
+  panTo(p: LatLng): void {
+    this.raw.panTo([p.lng, p.lat], { duration: 450 });
+  }
+
+  /** Pixel nudge, same sign convention the page used with Google. */
+  panBy(x: number, y: number): void {
+    this.raw.panBy([x, y], { duration: 300 });
+  }
+
+  fitBounds(b: Bounds, paddingPx = 60): void {
+    if (b.isEmpty()) return;
+    this.raw.fitBounds(b.toArray(), { padding: paddingPx, duration: 0, maxZoom: 17 });
+  }
+
+  /** Swap satellite / streets, keeping the camera where it is. */
+  async setKind(kind: MapKind): Promise<void> {
+    if (kind === this.kind) return;
+    this.kind = kind;
+    this.raw.setStyle(styleFor(kind));
+    await new Promise<void>((resolve) => this.raw.once("styledata", () => resolve()));
+  }
+
+  getKind(): MapKind {
+    return this.kind;
+  }
+
+  resize(): void {
+    try {
+      this.raw.resize();
+    } catch {
+      /* not mounted */
+    }
+  }
+
+  remove(): void {
+    try {
+      this.raw.remove();
+    } catch {
+      /* already gone */
+    }
+  }
+}

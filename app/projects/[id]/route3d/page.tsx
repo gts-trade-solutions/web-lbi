@@ -6,6 +6,20 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 // route map has every tool (curve arrow, measure, redo, dashed and filled
 // shapes) and can be re-opened and edited later.
 import PhotoAnnotator from "../../../../components/PhotoAnnotator";
+
+// The map runs on MapLibre GL with keyless raster tiles. Google rejected
+// the key on the live host, and a survey map that shows nothing until a
+// paid key is configured correctly is not worth the dependency.
+import "maplibre-gl/dist/maplibre-gl.css";
+import {
+  Bounds,
+  InfoPopup,
+  Pin,
+  RouteLine,
+  RouteMap,
+  loadMapLibre,
+  type MapKind,
+} from "../../../../lib/routeMapLibre";
 import { useParams, useSearchParams, useRouter } from "next/navigation";
 import { loadCanvasSafeImage } from "../../../../lib/authedImage";
 import { formatNePair } from "../../../../lib/coordFormat";
@@ -82,7 +96,8 @@ function stateName(value: unknown): string {
   return match || (cleaned.length > 1 ? cleaned[cleaned.length - 1] : "");
 }
 
-const GMAPS_KEY = process.env.NEXT_PUBLIC_GOOGLE_MAPS_API_KEY || "";
+// Satellite imagery and labels come from Esri's public tile services and
+// need no key, so there is nothing to configure for the map to work.
 
 // The same list the points grid offers, so a category corrected on the map
 // stays one of the values the report and the Word export already know.
@@ -116,52 +131,6 @@ function authHeaders(): Record<string, string> {
 // responses, so compare photos by address without the query string.
 function sameFile(a: string, b: string) {
   return !!a && !!b && a.split("?")[0] === b.split("?")[0];
-}
-
-// Inject the Google Maps JS API "inline bootstrap loader" exactly once.
-let gmapsLoader: Promise<void> | null = null;
-function loadGoogleMaps(key: string): Promise<void> {
-  if (typeof window === "undefined") return Promise.resolve();
-  if ((window as any).google?.maps?.importLibrary) return Promise.resolve();
-  if (gmapsLoader) return gmapsLoader;
-
-  gmapsLoader = new Promise<void>((resolve, reject) => {
-    try {
-      ((g: any) => {
-        let h: any;
-        const c = "google";
-        const m = document;
-        const b = window as any;
-        const d = (b[c] || (b[c] = {})).maps || ((b[c] = b[c] || {}).maps = {});
-        const r = new Set<string>();
-        const e = new URLSearchParams();
-        const u = () =>
-          h ||
-          (h = new Promise<void>(async (res, rej) => {
-            const a = m.createElement("script");
-            e.set("libraries", Array.from(r) + "");
-            for (const k in g)
-              e.set(k.replace(/[A-Z]/g, (t) => "_" + t[0].toLowerCase()), g[k]);
-            e.set("callback", c + ".maps.__ib__");
-            a.src = `https://maps.${c}apis.com/maps/api/js?` + e;
-            (d as any).__ib__ = res;
-            a.onerror = () => (h = rej(Error("Google Maps could not load.")));
-            m.head.append(a);
-          }));
-        (d as any).importLibrary = (f: string, ...n: any[]) =>
-          r.add(f) && u().then(() => (d as any).importLibrary(f, ...n));
-      })({ key, v: "weekly" });
-
-      const check = () => {
-        if ((window as any).google?.maps?.importLibrary) resolve();
-        else setTimeout(check, 50);
-      };
-      check();
-    } catch (err) {
-      reject(err as Error);
-    }
-  });
-  return gmapsLoader;
 }
 
 export default function RouteMapPage() {
@@ -210,7 +179,6 @@ export default function RouteMapPage() {
       return "";
     }
   });
-
 
   // "Share this report" dialog (authored side only, never in share view).
   const [shareOpen, setShareOpen] = useState(false);
@@ -333,7 +301,12 @@ export default function RouteMapPage() {
   const [locMenuOpen, setLocMenuOpen] = useState(false);
 
   const containerRef = useRef<HTMLDivElement | null>(null);
-  const mapRef = useRef<any>(null);
+  const mapRef = useRef<RouteMap | null>(null);
+  // Satellite (imagery + labels) or plain streets, replacing Google's own
+  // map-type control. Held in a ref too, so rebuilding the map after a point
+  // edit keeps the view the user picked.
+  const [mapKind, setMapKind] = useState<MapKind>("satellite");
+  const mapKindRef = useRef<MapKind>("satellite");
   const markersRef = useRef<any[]>([]);
   const infoRef = useRef<any>(null);
   const photoCacheRef = useRef<Record<string, string | null>>({});
@@ -343,7 +316,7 @@ export default function RouteMapPage() {
   const focusedRef = useRef<number>(-1);
   const playingRef = useRef(false);
   const animTimerRef = useRef<any>(null);
-  const gRef = useRef<any>(null);
+
   const routePathRef = useRef<any[]>([]);
   const routeLinesRef = useRef<any[]>([]);
   const activeTourRef = useRef<"report" | "location" | null>(null);
@@ -375,23 +348,21 @@ export default function RouteMapPage() {
 
   // Pre-load the satellite tiles for a spot before the tour reveals it, so play
   // never starts on the bare (grey/empty) map. Centres+zooms the camera there
-  // and resolves once the map fires `tilesloaded` — or after a short timeout so
+  // and resolves once the map goes idle — or after a short timeout so
   // a slow network can never stall the tour.
   const warmTiles = (lat: number, lng: number, zoom: number) =>
     new Promise<void>((resolve) => {
-      const g = (window as any).google;
       const map = mapRef.current;
-      if (!g?.maps?.event || !map) return resolve();
+      if (!map) return resolve();
       let done = false;
-      let listener: any = null;
       const finish = () => {
         if (done) return;
         done = true;
-        try { listener?.remove?.(); } catch { /* ignore */ }
         resolve();
       };
-      // Attach the listener BEFORE moving so the resulting tile load is caught.
-      listener = g.maps.event.addListenerOnce(map, "tilesloaded", finish);
+      // Listen BEFORE moving, so the tile load this triggers is the one
+      // caught. MapLibre fires idle once every tile for the view is drawn.
+      try { map.raw.once("idle", finish); } catch { /* ignore */ }
       try {
         map.setCenter({ lat, lng });
         map.setZoom(zoom);
@@ -444,13 +415,12 @@ export default function RouteMapPage() {
   // distance at which the line reaches each location, draw the full line, and
   // frame the whole route. Does NOT start playing.
   const prepareLocationTour = () => {
-    const g = gRef.current;
     const map = mapRef.current;
     const rawPath = routePathRef.current;
     const stops = locationIndices();
     locAnimRef.current = null;
     setLocReady(false);
-    if (!(g && map && rawPath && rawPath.length > 1) || !stops.length) return;
+    if (!(map && rawPath && rawPath.length > 1) || !stops.length) return;
 
     const path = rawPath.map((p: any) =>
       typeof p.lat === "function" ? { lat: p.lat(), lng: p.lng() } : { lat: p.lat, lng: p.lng }
@@ -480,18 +450,15 @@ export default function RouteMapPage() {
       return cum[best];
     });
 
-    // Fresh polylines (full line visible). Reuse the shared store.
+    // Fresh lines (full line visible). Reuse the shared store.
     for (const l of routeLinesRef.current) { try { l.setMap(null); } catch { /* ignore */ } }
     routeLinesRef.current = [];
-    const casing = new g.maps.Polyline({ map, path, strokeColor: LINE_CASING, strokeWeight: 9, strokeOpacity: 1, zIndex: 1 });
-    let icons: any;
-    try {
-      const ap = g?.maps?.SymbolPath?.FORWARD_CLOSED_ARROW;
-      if (ap != null) icons = [{ icon: { path: ap, scale: 3, strokeColor: LINE_CASING, strokeWeight: 1, fillColor: "#fff", fillOpacity: 1 }, offset: "0", repeat: "90px" }];
-    } catch { /* ignore */ }
-    const lineOpts: any = { map, path, strokeColor: LINE_MAIN, strokeWeight: 5, strokeOpacity: 1, zIndex: 2 };
-    if (icons) lineOpts.icons = icons;
-    const line = new g.maps.Polyline(lineOpts);
+    // Casing under, main line over, direction arrows along the main line —
+    // the same three-part look the Google polylines had.
+    const casing = new RouteLine(map.raw, { id: "loc-casing", color: LINE_CASING, width: 9 });
+    const line = new RouteLine(map.raw, { id: "loc-main", color: LINE_MAIN, width: 5, arrows: true });
+    casing.setPath(path);
+    line.setPath(path);
     routeLinesRef.current = [casing, line];
 
     fitAllRef.current?.();
@@ -889,8 +856,6 @@ export default function RouteMapPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [lightbox]);
 
-
-
   // Upload a video (or photo) and attach it to the currently open point, so it
   // shows in the route-map carousel here and in the client's shared link.
   const addMediaToPoint = async (file: File | null) => {
@@ -1027,71 +992,54 @@ export default function RouteMapPage() {
       </div>`;
   };
 
-  // ---- Google key rejected ----
-  // When Google refuses the key it draws its OWN grey "Sorry! Something went
-  // wrong" panel inside the map div and tells the user to open the JavaScript
-  // console. It also calls window.gm_authFailure, so hook that and say what to
-  // actually fix. (A key that is simply MISSING never gets here - the
-  // "API key required" card above catches that case.)
+  // The basemap choice survives a map rebuild (which a point edit causes),
+  // and switching it swaps the style on the live map.
   useEffect(() => {
-    if (typeof window === "undefined") return;
-    const prev = (window as any).gm_authFailure;
-    (window as any).gm_authFailure = () => {
-      const host = window.location.hostname;
-      setMapError(
-        `Google rejected the Maps key for ${host}. In Google Cloud Console check: ` +
-          `billing is enabled on the project, "Maps JavaScript API" is enabled, and the ` +
-          `key’s HTTP-referrer restriction allows https://${host}/* — then rebuild ` +
-          `(NEXT_PUBLIC_ keys are baked in at build time).`
-      );
-    };
-    return () => {
-      (window as any).gm_authFailure = prev;
-    };
-  }, []);
+    mapKindRef.current = mapKind;
+    const map = mapRef.current;
+    if (!map || map.getKind() === mapKind) return;
+    map.setKind(mapKind).catch(() => {
+      /* style failed to swap — the old one is still on screen */
+    });
+  }, [mapKind]);
 
   // ---- 2. Init the satellite map once points are loaded ----
   useEffect(() => {
-    if (!GMAPS_KEY || !points.length || !containerRef.current) return;
+    if (!points.length || !containerRef.current) return;
     let cancelled = false;
 
     (async () => {
       try {
-        await loadGoogleMaps(GMAPS_KEY);
-        if (cancelled) return;
-        const g = (window as any).google;
-        await g.maps.importLibrary("maps");
-        if (cancelled) return;
+        const ml = await loadMapLibre();
+        if (cancelled || !containerRef.current) return;
 
-        const bounds = new g.maps.LatLngBounds();
+        const bounds = new Bounds();
         points.forEach((p) => bounds.extend({ lat: p.lat, lng: p.lng }));
 
-        const map = new g.maps.Map(containerRef.current, {
-          mapTypeId: "hybrid", // satellite + labels, like the reference image
+        const map = new RouteMap(ml, containerRef.current, {
           center: bounds.getCenter(),
           zoom: 10,
-          tilt: 0,
-          mapTypeControl: true,
-          streetViewControl: false,
-          fullscreenControl: true,
-          // Colour shown while satellite tiles are still loading (when the
-          // camera pans/zooms to a new point). A dark backdrop blends with the
-          // imagery instead of flashing an ugly light-grey box.
-          backgroundColor: "#0f1e2b",
+          kind: mapKindRef.current,
         });
+        // Layers (the route line) can only be added once the style is in.
+        await map.whenReady();
+        if (cancelled) {
+          map.remove();
+          return;
+        }
         map.fitBounds(bounds, 60);
         mapRef.current = map;
 
         // Re-fit to the whole route (end-to-end overview) on demand.
         fitAllRef.current = () => {
-          const b = new g.maps.LatLngBounds();
+          const b = new Bounds();
           points.forEach((p) => b.extend({ lat: p.lat, lng: p.lng }));
           map.fitBounds(b, 60);
         };
 
-        // disableAutoPan keeps the map steady — otherwise opening a popup
-        // pans/"jumps" the camera to fit the info window.
-        const info = new g.maps.InfoWindow({ disableAutoPan: true });
+        // The popup is anchored to the pin and never pans the camera, the
+        // same reason the Google info window set disableAutoPan.
+        const info = new InfoPopup(ml);
         infoRef.current = info;
 
         // Focus helper: open details + zoom in to the point.
@@ -1107,7 +1055,7 @@ export default function RouteMapPage() {
           // at the top edge.
           map.panBy(0, -140);
           info.setContent(infoHtml(p, photoCacheRef.current[p.id] ?? null));
-          info.open(map, markersRef.current[i]);
+          info.open(map.raw, markersRef.current[i]);
           const url = await fetchFirstPhoto(p.id);
           // Only update if this point is still the one being shown.
           if (!cancelled && url && focusedRef.current === i) {
@@ -1143,7 +1091,7 @@ export default function RouteMapPage() {
                <b style="color:#fff;font-size:16px;font-weight:800">${escapeHtml(name)}</b>
              </div>`
           );
-          info.open(map, markersRef.current[i]);
+          info.open(map.raw, markersRef.current[i]);
         };
         focusLocationRef.current = focusLocation;
 
@@ -1177,12 +1125,10 @@ export default function RouteMapPage() {
             );
           }
           const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${W}" height="${H}" viewBox="0 0 ${W} ${H}">${parts.join("")}</svg>`;
-          return {
-            url: "data:image/svg+xml;charset=UTF-8," + encodeURIComponent(svg),
-            size: new g.maps.Size(W, H),
-            scaledSize: new g.maps.Size(W, H),
-            anchor: new g.maps.Point(W / 2, cy),
-          };
+          // MapLibre markers take a DOM element, so the SVG goes in as-is.
+          // anchorY is the circle’s centre line: the pin has to sit ON the
+          // coordinate, not hang below it by half the date chip.
+          return { svg, anchorY: cy };
         };
         markersRef.current = points.map((p, i) => {
           const isStart = i === 0;
@@ -1198,18 +1144,17 @@ export default function RouteMapPage() {
                   ? "#dc2626"
                   : "#64748b";
           const big = isStart || isEnd;
-          const opts: any = {
-            position: { lat: p.lat, lng: p.lng },
-            map,
-            title:
-              (isStart ? `START — ${p.category}` : isEnd ? `END — ${p.category}` : p.category) +
-              (p.difficulty ? ` (${p.difficulty})` : "") +
-              (p.date ? ` · ${p.date}` : ""),
-            icon: pinIcon(p.n, diffColor, big, p.date),
-            zIndex: big ? 1000 : undefined,
-          };
-          const marker = new g.maps.Marker(opts);
-          marker.addListener("click", () => {
+          const icon = pinIcon(p.n, diffColor, big, p.date);
+          const title =
+            (isStart ? `START — ${p.category}` : isEnd ? `END — ${p.category}` : p.category) +
+            (p.difficulty ? ` (${p.difficulty})` : "") +
+            (p.date ? ` · ${p.date}` : "");
+          const marker = new Pin(ml, map.raw, { lat: p.lat, lng: p.lng }, icon.svg, {
+            title,
+            anchorY: icon.anchorY,
+            big,
+          });
+          marker.onClick(() => {
             stopAnim();
             focus(i);
           });
@@ -1219,9 +1164,7 @@ export default function RouteMapPage() {
         // Route line through the points — road-following via Directions when
         // possible. Store g/path/lines so the line can be redrawn slowly
         // during the Locations tour.
-        gRef.current = g;
         const routeInfo = await drawRoute(
-          g,
           map,
           points,
           routeLinesRef,
@@ -1236,7 +1179,7 @@ export default function RouteMapPage() {
         // its billing is on, otherwise from the free OpenRouteService proxy.
         if (!routeInfo.road) {
           setRouteHint(
-            "Showing a straight route — road directions aren’t available yet. Add your free OpenRouteService key (ORS_API_KEY) on the server to follow roads, or enable Google billing."
+            "Showing a straight route — road directions aren’t available yet. Add your free OpenRouteService key (ORS_API_KEY) on the server and restart to follow real roads."
           );
         } else if (routeInfo.straight) {
           setRouteHint("Most of the route follows roads; a few sections with no drivable road are shown straight.");
@@ -1258,7 +1201,7 @@ export default function RouteMapPage() {
         if (!cancelled) {
           setMapError(
             e?.message ||
-              "Failed to load Google Maps. Check the API key has Maps JavaScript API enabled with billing on."
+              "The map could not load. Check this machine can reach the tile server."
           );
         }
       }
@@ -1266,6 +1209,17 @@ export default function RouteMapPage() {
 
     return () => {
       cancelled = true;
+      // MapLibre holds a WebGL context; dropping the ref is not enough, and
+      // browsers only allow a handful at once. Every rebuild (a point edit,
+      // a filter change) would otherwise leak one.
+      try {
+        mapRef.current?.remove();
+      } catch {
+        /* already gone */
+      }
+      mapRef.current = null;
+      markersRef.current = [];
+      routeLinesRef.current = [];
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [points]);
@@ -1442,32 +1396,12 @@ export default function RouteMapPage() {
   };
 
   // ---- Render ----
-  if (!GMAPS_KEY) {
-    return (
-      <div style={styles.page}>
-        <TopBar onBack={isShare ? undefined : () => router.back()} title="Route Map (satellite)" />
-        <div style={styles.card}>
-          <div style={styles.h2}>Google Maps API key required</div>
-          <p style={styles.p}>
-            Add a key to <code>.env.local</code> and restart the dev server:
-          </p>
-          <pre style={styles.pre}>NEXT_PUBLIC_GOOGLE_MAPS_API_KEY=your_key_here</pre>
-          <p style={styles.p}>
-            In Google Cloud Console enable <b>Maps JavaScript API</b> (and{" "}
-            <b>Directions API</b> for road-following routes), enable billing, and
-            restrict the key to your domain.
-          </p>
-        </div>
-      </div>
-    );
-  }
-
   return (
     <div style={styles.page}>
       <style>{`
-        .gm-style-iw.gm-style-iw-c { padding: 8px !important; border-radius: 12px !important; }
-        .gm-style-iw-d { overflow: hidden !important; }
-        .gm-style-iw-tail, .gm-style-iw-t::after { }
+        .maplibregl-popup-content { padding: 10px 12px; border-radius: 12px; box-shadow: 0 10px 30px rgba(2,6,23,0.35); }
+        .maplibregl-popup-close-button { font-size: 18px; padding: 2px 7px; color: #475467; }
+        .maplibregl-ctrl-attrib { font-size: 10px; }
       `}</style>
       <TopBar
         onBack={isShare ? undefined : handleBack}
@@ -1536,6 +1470,27 @@ export default function RouteMapPage() {
               <button style={styles.ctrlBtn} onClick={togglePlay}>
                 {playing && activeTourRef.current === "report" ? "⏸ Pause" : "▶ Play reports"}
               </button>
+
+              {/* Satellite or streets — replaces Google’s map-type control. */}
+              <select
+                value={mapKind}
+                onChange={(e) => setMapKind(e.target.value as MapKind)}
+                title="Switch the base map"
+                style={{
+                  height: 38,
+                  borderRadius: 10,
+                  border: "1px solid rgba(255,255,255,0.25)",
+                  background: "#1f2937",
+                  color: "#fff",
+                  fontWeight: 800,
+                  padding: "0 10px",
+                  cursor: "pointer",
+                  outline: "none",
+                }}
+              >
+                <option value="satellite">🛰 Satellite</option>
+                <option value="streets">🗺 Streets</option>
+              </select>
 
               {/* Filter the map pins by route difficulty (the line stays whole). */}
               <select
@@ -2160,8 +2115,7 @@ const LINE_MAIN = "#8ab4f8"; // light blue top
 // Interpolates *within* each segment (not vertex-by-vertex) and eases the
 // progress so the line grows continuously rather than jumping.
 function animateLineDraw(
-  g: any,
-  map: any,
+  map: RouteMap,
   rawPath: any[],
   durationMs = 4500,
   store?: { current: any[] },
@@ -2220,49 +2174,12 @@ function animateLineDraw(
     fired = reachDist.map(() => false);
   }
 
-  const casing = new g.maps.Polyline({
-    map,
-    path: [path[0]],
-    strokeColor: LINE_CASING,
-    strokeWeight: 9,
-    strokeOpacity: 1,
-    zIndex: 1,
-  });
-  // Repeating direction arrows along the line (shows travel direction + turns).
-  // Guarded so a missing SymbolPath can never break the animation.
-  let icons: any = undefined;
-  try {
-    const arrowPath = g?.maps?.SymbolPath?.FORWARD_CLOSED_ARROW;
-    if (arrowPath != null) {
-      icons = [
-        {
-          icon: {
-            path: arrowPath,
-            scale: 3,
-            strokeColor: LINE_CASING,
-            strokeWeight: 1,
-            fillColor: "#ffffff",
-            fillOpacity: 1,
-          },
-          offset: "0",
-          repeat: "90px",
-        },
-      ];
-    }
-  } catch {
-    icons = undefined;
-  }
-
-  const lineOpts: any = {
-    map,
-    path: [path[0]],
-    strokeColor: LINE_MAIN,
-    strokeWeight: 5,
-    strokeOpacity: 1,
-    zIndex: 2,
-  };
-  if (icons) lineOpts.icons = icons;
-  const line = new g.maps.Polyline(lineOpts);
+  // Casing underneath, main line on top, repeating direction arrows along
+  // the main line so travel direction and turns read at a glance.
+  const casing = new RouteLine(map.raw, { id: "route-casing", color: LINE_CASING, width: 9 });
+  const line = new RouteLine(map.raw, { id: "route-main", color: LINE_MAIN, width: 5, arrows: true });
+  casing.setPath([path[0]]);
+  line.setPath([path[0]]);
 
   if (store) store.current = [casing, line];
 
@@ -2323,8 +2240,8 @@ function animateLineDraw(
 type RouteBuild = {
   road: boolean; // did ANY section follow real roads?
   straight: boolean; // did ANY section fall back to a straight line?
-  status: string; // last non-OK Directions status (for a user hint)
-  via: "google" | "ors" | "straight"; // where the road geometry came from
+  status: string; // why routing failed, if it did (for a user hint)
+  via: "ors" | "straight"; // where the road geometry came from
 };
 
 // ORS free plan caps a directions request at 50 stops.
@@ -2356,77 +2273,16 @@ async function orsRoute(
   return { path, road, straight };
 }
 
-// Ask Directions for ONE batch, retrying transient failures and shrinking the
-// batch if it has too many waypoints. Returns the road path or null.
-async function routeBatch(
-  g: any,
-  service: any,
-  batch: ReportPoint[],
-  onStatus: (s: string) => void,
-  depth = 0
-): Promise<any[] | null> {
-  if (batch.length < 2) return null;
-  const origin = { lat: batch[0].lat, lng: batch[0].lng };
-  const destination = { lat: batch[batch.length - 1].lat, lng: batch[batch.length - 1].lng };
-  const waypoints = batch.slice(1, -1).map((p) => ({
-    location: { lat: p.lat, lng: p.lng },
-    stopover: true,
-  }));
-
-  const attempt = (): Promise<{ ok: boolean; res?: any; status?: string }> =>
-    new Promise((resolve) => {
-      let tries = 0;
-      const go = () => {
-        service.route(
-          { origin, destination, waypoints, travelMode: g.maps.TravelMode.DRIVING },
-          (res: any, status: string) => {
-            if (status === "OK" && res) return resolve({ ok: true, res });
-            // Transient — back off and retry a few times.
-            if ((status === "OVER_QUERY_LIMIT" || status === "UNKNOWN_ERROR") && tries < 3) {
-              tries += 1;
-              setTimeout(go, 500 * tries);
-              return;
-            }
-            resolve({ ok: false, status });
-          }
-        );
-      };
-      go();
-    });
-
-  const r = await attempt();
-  if (r.ok) {
-    const overview = r.res?.routes?.[0]?.overview_path || [];
-    return overview.length >= 2 ? overview : null;
-  }
-  onStatus(r.status || "UNKNOWN");
-
-  // Split-and-retry on the common failures so ONE un-routable pair (or too many
-  // stops) only makes its own tiny segment straight — not the whole 25-point
-  // batch. Previously only MAX_WAYPOINTS_EXCEEDED split, so a single ZERO_RESULTS
-  // point (e.g. slightly-off GPS) turned a long stretch into a straight line.
-  const splittable =
-    r.status === "MAX_WAYPOINTS_EXCEEDED" ||
-    r.status === "ZERO_RESULTS" ||
-    r.status === "NOT_FOUND";
-  if (splittable && batch.length > 2 && depth < 5) {
-    const mid = Math.ceil(batch.length / 2);
-    const left = await routeBatch(g, service, batch.slice(0, mid + 1), onStatus, depth + 1);
-    const right = await routeBatch(g, service, batch.slice(mid), onStatus, depth + 1);
-    if (left || right) {
-      return [...(left || batch.slice(0, mid + 1).map((p) => ({ lat: p.lat, lng: p.lng }))), ...(right || [])];
-    }
-  }
-  return null;
-}
-
-// Draw a road-following route (Directions) through the points in batches, then
-// animate it drawing start->end. Each batch falls back to a STRAIGHT segment on
-// its own if roads can't be fetched, so one bad section never wipes out
-// road-following for the whole route.
+/**
+ * Build the route line through the points and draw it.
+ *
+ * Road geometry comes from the free OpenRouteService proxy. Google
+ * Directions used to be tried first, but it needed the same billed key the
+ * map itself needed, and the map no longer uses one — so a route that fell
+ * back to ORS anyway was paying for two round trips of latency first.
+ */
 async function drawRoute(
-  g: any,
-  map: any,
+  map: RouteMap,
   points: ReportPoint[],
   store?: { current: any[] },
   onPath?: (path: any[]) => void,
@@ -2437,57 +2293,9 @@ async function drawRoute(
   const build: RouteBuild = { road: false, straight: false, status: "", via: "straight" };
   if (points.length < 2) return build;
 
-  let fullPath: any[] = [];
-  const pushStraight = (batch: ReportPoint[]) => {
-    for (const p of batch) fullPath.push({ lat: p.lat, lng: p.lng });
-    build.straight = true;
-  };
+  let fullPath: Array<{ lat: number; lng: number }> = [];
 
-  // 1) Prefer Google Directions (only works when the key has billing on).
-  try {
-    await g.maps.importLibrary("routes");
-    const service = new g.maps.DirectionsService();
-    const BATCH = 25; // stops per request (origin + up to 23 waypoints + destination)
-    const onStatus = (s: string) => {
-      build.status = s;
-    };
-
-    for (let start = 0; start < points.length - 1; start += BATCH - 1) {
-      const batch = points.slice(start, start + BATCH);
-      if (batch.length < 2) break;
-      // eslint-disable-next-line no-await-in-loop
-      const road = await routeBatch(g, service, batch, onStatus);
-      if (road && road.length >= 2) {
-        for (const ll of road) fullPath.push(ll);
-        build.road = true;
-        build.via = "google";
-      } else if (fetchRoad) {
-        // Google failed for THIS section — try OpenRouteService for just this
-        // section before drawing it as a straight line. (Previously a single
-        // failed section stayed straight because the whole-route ORS fallback
-        // below only runs when Google produced no roads at all.)
-        // eslint-disable-next-line no-await-in-loop
-        const orsSeg = await orsRoute(batch, fetchRoad);
-        if (orsSeg.road && orsSeg.path.length >= 2) {
-          for (const ll of orsSeg.path) fullPath.push(ll);
-          build.road = true;
-          if (orsSeg.straight) build.straight = true;
-          if (build.via === "straight") build.via = "ors";
-        } else {
-          pushStraight(batch);
-        }
-      } else {
-        pushStraight(batch); // this section only
-      }
-    }
-  } catch (e) {
-    console.warn("[routemap] directions unavailable:", e);
-    if (!build.status) build.status = "LIBRARY";
-    fullPath.length = 0;
-  }
-
-  // 2) Google gave no roads (billing off / denied) -> free OpenRouteService.
-  if (!build.road && fetchRoad) {
+  if (fetchRoad) {
     try {
       const ors = await orsRoute(points, fetchRoad);
       if (ors.road) {
@@ -2498,29 +2306,22 @@ async function drawRoute(
       }
     } catch (e) {
       console.warn("[routemap] ORS routing failed:", e);
+      build.status = "ORS_FAILED";
     }
   }
 
-  // 3) Nothing usable at all -> straight through every point.
+  // Nothing usable at all -> straight through every point.
   if (fullPath.length < 2) {
-    fullPath.length = 0;
-    for (const p of points) fullPath.push({ lat: p.lat, lng: p.lng });
+    fullPath = points.map((p) => ({ lat: p.lat, lng: p.lng }));
     build.road = false;
     build.straight = true;
     build.via = "straight";
   }
 
-  // Ensure SymbolPath (for the arrows) is loaded; ignore if unavailable.
-  try {
-    await g.maps.importLibrary("core");
-  } catch {
-    // ignore
-  }
-
   onPath?.(fullPath);
 
   try {
-    animateLineDraw(g, map, fullPath, 4000, store);
+    animateLineDraw(map, fullPath, 4000, store);
   } catch (e) {
     console.warn("[routemap] line animation failed:", e);
   }
