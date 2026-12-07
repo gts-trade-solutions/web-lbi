@@ -134,6 +134,12 @@ export class Bounds {
   }
 }
 
+/** A valid, drawable “nothing” for a GeoJSON source. */
+const EMPTY_GEOJSON: GeoJSON.FeatureCollection = {
+  type: "FeatureCollection",
+  features: [],
+};
+
 /** Draw the repeating direction arrow once and hand it to the style. */
 function addArrowImage(map: MlMap): void {
   if (map.hasImage("route-arrow")) return;
@@ -180,7 +186,10 @@ export class RouteLine {
       if (!map.getSource(srcId)) {
         map.addSource(srcId, {
           type: "geojson",
-          data: { type: "Feature", properties: {}, geometry: { type: "LineString", coordinates: [] } },
+          // An EMPTY FeatureCollection, not an empty LineString: a
+          // LineString needs two positions to be valid GeoJSON, and a source
+          // whose data does not parse renders nothing.
+          data: EMPTY_GEOJSON,
         });
       }
       if (!map.getLayer(srcId)) {
@@ -234,6 +243,13 @@ export class RouteLine {
       | { setData: (d: unknown) => void }
       | undefined;
     if (!src || typeof src.setData !== "function") return;
+    // Fewer than two positions is not a LineString. The draw animation's
+    // first frames have exactly one, so without this the source was handed
+    // invalid geometry before it ever got a real path.
+    if (points.length < 2) {
+      src.setData(EMPTY_GEOJSON);
+      return;
+    }
     src.setData({
       type: "Feature",
       properties: {},
