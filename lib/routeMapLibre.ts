@@ -190,7 +190,12 @@ export class RouteLine {
       });
     }
     if (opts.arrows) {
-      addArrowImage(map);
+      // Never let a failed arrow image take the route line down with it.
+      try {
+        addArrowImage(map);
+      } catch (err) {
+        console.warn("[routemap] arrow image failed - line drawn without arrows:", err);
+      }
       const arrowId = `arrow-${this.id}`;
       if (map.hasImage("route-arrow") && !map.getLayer(arrowId)) {
         map.addLayer({
@@ -255,28 +260,31 @@ export class Pin {
     map: MlMap,
     position: LatLng,
     svg: string,
-    opts: { title?: string; anchorY: number; big?: boolean }
+    opts: { title?: string; anchorY: number; height: number; big?: boolean }
   ) {
     const el = document.createElement("div");
     el.innerHTML = svg;
     el.style.cursor = "pointer";
     el.style.lineHeight = "0";
     if (opts.title) el.title = opts.title;
-    // Google anchored the icon at the circle's centre, not the image's; the
-    // marker offset reproduces that so the pin sits ON its coordinate.
+    if (opts.big) el.style.zIndex = "1000";
     this.el = el;
+    // MapLibre positions a marker by writing `transform` on THIS element
+    // every frame, so the offset MUST go through the Marker options.
+    // Setting el.style.transform here instead overwrote the positioning and
+    // dropped every pin into normal document flow - they came out stacked
+    // in a column down the map instead of on their coordinates.
+    //
+    // Google anchored the icon at the circle's centre rather than the
+    // image's; with the default centre anchor, shifting by
+    // (height/2 - anchorY) puts that same circle centre on the point, so
+    // the date chip hangs below without moving the pin off its location.
     this.marker = new ml.Marker({
       element: el,
-      anchor: "top-left",
-      offset: [0, 0],
+      offset: [0, opts.height / 2 - opts.anchorY],
     })
       .setLngLat([position.lng, position.lat])
       .addTo(map);
-    // Centre the circle on the point: shift left by half the image and up by
-    // the circle's centre line.
-    el.style.transform = `translate(-50%, -${opts.anchorY}px)`;
-    el.style.position = "relative";
-    if (opts.big) el.style.zIndex = "1000";
   }
 
   /** The difficulty filter hides pins rather than removing them. */

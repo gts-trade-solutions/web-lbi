@@ -1126,9 +1126,10 @@ export default function RouteMapPage() {
           }
           const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${W}" height="${H}" viewBox="0 0 ${W} ${H}">${parts.join("")}</svg>`;
           // MapLibre markers take a DOM element, so the SVG goes in as-is.
-          // anchorY is the circle’s centre line: the pin has to sit ON the
-          // coordinate, not hang below it by half the date chip.
-          return { svg, anchorY: cy };
+          // anchorY is the circle’s centre line and H the whole image: the
+          // pin has to sit ON the coordinate, with the date chip hanging
+          // below it rather than pushing it off the point.
+          return { svg, anchorY: cy, height: H };
         };
         markersRef.current = points.map((p, i) => {
           const isStart = i === 0;
@@ -1152,6 +1153,7 @@ export default function RouteMapPage() {
           const marker = new Pin(ml, map.raw, { lat: p.lat, lng: p.lng }, icon.svg, {
             title,
             anchorY: icon.anchorY,
+            height: icon.height,
             big,
           });
           marker.onClick(() => {
