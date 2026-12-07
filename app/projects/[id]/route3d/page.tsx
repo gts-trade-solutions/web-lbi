@@ -1018,6 +1018,13 @@ export default function RouteMapPage() {
   useEffect(() => {
     if (!points.length || !containerRef.current) return;
     let cancelled = false;
+    // The map THIS run built. Teardown used to remove mapRef.current, but
+    // the ref is only assigned after `await map.whenReady()` — so a rerun
+    // before that resolved left the first map alive in the container while
+    // the second was built on top of it. Two stacked canvases: tiles and
+    // pins (DOM) still showed, and the route line, which is drawn INTO the
+    // canvas, was hidden under the abandoned one.
+    let created: RouteMap | null = null;
 
     (async () => {
       try {
@@ -1032,6 +1039,7 @@ export default function RouteMapPage() {
           zoom: 10,
           kind: mapKindRef.current,
         });
+        created = map;
         // Layers (the route line) can only be added once the style is in.
         await map.whenReady();
         if (cancelled) {
@@ -1188,6 +1196,19 @@ export default function RouteMapPage() {
         );
 
         if (cancelled) return;
+
+        // What actually ended up on the map. If the route is missing after
+        // all this, these two numbers say whether the layers were added and
+        // whether anything else is sitting on top of them.
+        console.log("[routemap] layers after draw", {
+          canvases: containerRef.current?.querySelectorAll("canvas").length ?? 0,
+          routeLayers: map.raw
+            .getStyle()
+            ?.layers?.map((l: { id: string }) => l.id)
+            .filter((id: string) => id.startsWith("line-") || id.startsWith("arrow-")),
+          allLayers: map.raw.getStyle()?.layers?.length ?? 0,
+        });
+
         // Explain a straight route when it happens. Roads come from Google when
         // its billing is on, otherwise from the free OpenRouteService proxy.
         if (!routeInfo.road) {
@@ -1222,15 +1243,14 @@ export default function RouteMapPage() {
 
     return () => {
       cancelled = true;
-      // MapLibre holds a WebGL context; dropping the ref is not enough, and
-      // browsers only allow a handful at once. Every rebuild (a point edit,
-      // a filter change) would otherwise leak one.
+      // Remove the map THIS run created, assigned or not. MapLibre holds a
+      // WebGL context, and browsers allow only a handful at once.
       try {
-        mapRef.current?.remove();
+        created?.remove();
       } catch {
         /* already gone */
       }
-      mapRef.current = null;
+      if (mapRef.current === created) mapRef.current = null;
       markersRef.current = [];
       routeLinesRef.current = [];
     };
