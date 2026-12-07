@@ -166,6 +166,8 @@ export class RouteLine {
   private map: MlMap;
   private id: string;
   private removed = false;
+  /** True when the source/layer could not be created at all. */
+  failed = false;
 
   constructor(
     map: MlMap,
@@ -174,44 +176,54 @@ export class RouteLine {
     this.map = map;
     this.id = opts.id;
     const srcId = `line-${this.id}`;
-    if (!map.getSource(srcId)) {
-      map.addSource(srcId, {
-        type: "geojson",
-        data: { type: "Feature", properties: {}, geometry: { type: "LineString", coordinates: [] } },
-      });
-    }
-    if (!map.getLayer(srcId)) {
-      map.addLayer({
-        id: srcId,
-        type: "line",
-        source: srcId,
-        layout: { "line-cap": "round", "line-join": "round" },
-        paint: { "line-color": opts.color, "line-width": opts.width },
-      });
+    try {
+      if (!map.getSource(srcId)) {
+        map.addSource(srcId, {
+          type: "geojson",
+          data: { type: "Feature", properties: {}, geometry: { type: "LineString", coordinates: [] } },
+        });
+      }
+      if (!map.getLayer(srcId)) {
+        map.addLayer({
+          id: srcId,
+          type: "line",
+          source: srcId,
+          layout: { "line-cap": "round", "line-join": "round" },
+          paint: { "line-color": opts.color, "line-width": opts.width },
+        });
+      }
+    } catch (err) {
+      // Loudly: with no source there is no route on the map, and silence
+      // here is what made an empty map look like a routing problem.
+      this.failed = true;
+      console.error("[routemap] could not add the route line " + srcId + ":", err);
     }
     if (opts.arrows) {
-      // Never let a failed arrow image take the route line down with it.
+      // The arrows are decoration. The WHOLE block is guarded, image and
+      // layer alike: a throw here used to escape the constructor before
+      // either line was given its path, so one unhappy symbol layer left
+      // the map with no route on it at all.
       try {
         addArrowImage(map);
+        const arrowId = `arrow-${this.id}`;
+        if (map.hasImage("route-arrow") && !map.getLayer(arrowId)) {
+          map.addLayer({
+            id: arrowId,
+            type: "symbol",
+            source: srcId,
+            layout: {
+              "symbol-placement": "line",
+              "symbol-spacing": 90,
+              "icon-image": "route-arrow",
+              "icon-size": 0.6,
+              "icon-rotation-alignment": "map",
+              "icon-allow-overlap": true,
+              "icon-ignore-placement": true,
+            },
+          });
+        }
       } catch (err) {
-        console.warn("[routemap] arrow image failed - line drawn without arrows:", err);
-      }
-      const arrowId = `arrow-${this.id}`;
-      if (map.hasImage("route-arrow") && !map.getLayer(arrowId)) {
-        map.addLayer({
-          id: arrowId,
-          type: "symbol",
-          source: srcId,
-          layout: {
-            "symbol-placement": "line",
-            "symbol-spacing": 90,
-            "icon-image": "route-arrow",
-            "icon-size": 0.6,
-            "icon-rotation-alignment": "map",
-            "icon-allow-overlap": true,
-            "icon-ignore-placement": true,
-          },
-        });
+        console.warn("[routemap] direction arrows unavailable - line drawn plain:", err);
       }
     }
   }
@@ -389,7 +401,20 @@ export class RouteMap {
   /** Resolves once the style is in and layers may be added. */
   whenReady(): Promise<void> {
     if (this.raw.isStyleLoaded()) return Promise.resolve();
-    return new Promise((resolve) => this.raw.once("load", () => resolve()));
+    return new Promise((resolve) => {
+      let done = false;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        resolve();
+      };
+      // Two chances plus a ceiling: if `load` had already fired before this
+      // listener went on, waiting for it alone would hang for ever and
+      // nothing after the await — pins, route, fitBounds — would ever run.
+      this.raw.once("load", finish);
+      this.raw.once("idle", finish);
+      setTimeout(finish, 5000);
+    });
   }
 
   setCenter(p: LatLng): void {

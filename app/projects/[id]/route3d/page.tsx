@@ -210,9 +210,14 @@ export default function RouteMapPage() {
   const fetchRoadPath = async (
     coords: Array<{ lat: number; lng: number }>
   ): Promise<Array<{ lat: number; lng: number }> | null> => {
+    // 25s ceiling: a routing call that never answers would otherwise leave
+    // the caller awaiting it for ever.
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 25000);
     try {
       const res = await fetch("/api/route-directions", {
         method: "POST",
+        signal: ctrl.signal,
         headers: {
           "Content-Type": "application/json",
           ...(isShare ? { "X-Share-Session": shareSession } : authHeaders()),
@@ -223,11 +228,17 @@ export default function RouteMapPage() {
           token: isShare ? shareToken : undefined,
         }),
       });
-      if (!res.ok) return null;
+      if (!res.ok) {
+        console.warn("[routemap] route-directions said", res.status);
+        return null;
+      }
       const data = await res.json().catch(() => null);
       return Array.isArray(data?.path) && data.path.length >= 2 ? data.path : null;
-    } catch {
+    } catch (err) {
+      console.warn("[routemap] route-directions call failed:", err);
       return null;
+    } finally {
+      clearTimeout(timer);
     }
   };
 
@@ -2295,16 +2306,37 @@ async function drawRoute(
   const build: RouteBuild = { road: false, straight: false, status: "", via: "straight" };
   if (points.length < 2) return build;
 
-  let fullPath: Array<{ lat: number; lng: number }> = [];
+  // Draw the straight line through the points FIRST. Routing is one or
+  // more network round trips, and the map used to sit there with no route
+  // on it at all until they came back — or for good, if they never did.
+  const straightPath = points.map((p) => ({ lat: p.lat, lng: p.lng }));
+  let fullPath = straightPath;
+  build.straight = true;
+  onPath?.(straightPath);
+  try {
+    animateLineDraw(map, straightPath, 1500, store);
+  } catch (e) {
+    console.warn("[routemap] line draw failed:", e);
+  }
 
   if (fetchRoad) {
     try {
       const ors = await orsRoute(points, fetchRoad);
-      if (ors.road) {
+      if (ors.road && ors.path.length >= 2) {
         fullPath = ors.path;
         build.road = true;
         build.straight = ors.straight;
         build.via = "ors";
+        onPath?.(fullPath);
+        // Swap the straight line for the road geometry in place — the
+        // line is already on screen, so no second animation.
+        for (const l of store?.current || []) {
+          try {
+            l.setPath(fullPath);
+          } catch {
+            /* that line is gone */
+          }
+        }
       }
     } catch (e) {
       console.warn("[routemap] ORS routing failed:", e);
@@ -2312,21 +2344,14 @@ async function drawRoute(
     }
   }
 
-  // Nothing usable at all -> straight through every point.
-  if (fullPath.length < 2) {
-    fullPath = points.map((p) => ({ lat: p.lat, lng: p.lng }));
-    build.road = false;
-    build.straight = true;
-    build.via = "straight";
-  }
-
-  onPath?.(fullPath);
-
-  try {
-    animateLineDraw(map, fullPath, 4000, store);
-  } catch (e) {
-    console.warn("[routemap] line animation failed:", e);
-  }
+  console.log("[routemap] route built", {
+    points: points.length,
+    pathPoints: fullPath.length,
+    via: build.via,
+    road: build.road,
+    straight: build.straight,
+    status: build.status,
+  });
 
   return build;
 }
