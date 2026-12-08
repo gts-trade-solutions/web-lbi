@@ -920,23 +920,10 @@ export default function RouteMapPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Bridge the popup's Edit button (raw HTML) to the React edit dialog.
-  useEffect(() => {
-    (window as any).__route3dEdit = (reportId: string) => {
-      const p = points.find((x) => x.id === reportId);
-      if (!p || isShare) return;
-      stopAnim();
-      infoRef.current?.close?.();
-      openPointEditor(p);
-    };
-    return () => {
-      delete (window as any).__route3dEdit;
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [points, isShare]);
 
-  // Open the point editor. Both the pin popup and the photo lightbox use
-  // this, so they can never drift apart.
+  // Open the point editor. Reached from the photo lightbox; the pin popup
+  // deliberately has no Edit button - it is a small hover card and the
+  // button crowded it.
   const openPointEditor = (p: ReportPoint | null | undefined) => {
     if (!p || isShare) return;
     setEditErr(null);
@@ -990,11 +977,7 @@ export default function RouteMapPage() {
   const infoHtml = (p: ReportPoint, photoUrl: string | null) => {
     // onerror hides the image if the URL is broken — otherwise a blank
     // 150px white box is left at the bottom of the popup.
-    // Correct this point in place. Hidden on a share link (read-only client
-    // view). The handler is installed on window by the effect above.
-    const editBtn = isShare
-      ? ""
-      : `<button type="button" onclick="window.__route3dEdit && window.__route3dEdit('${p.id}')" style="margin-top:8px;width:100%;padding:7px 10px;border-radius:8px;border:1px solid #cbd5e1;background:#f8fafc;color:#0f172a;font-weight:800;font-size:12.5px;cursor:pointer;font-family:inherit">&#9999;&#65039; Edit details</button>`;
+
     const img = photoUrl
       ? `<img src="${photoUrl}" onclick="window.__route3dLightbox && window.__route3dLightbox('${photoUrl}','${p.id}')" onerror="this.style.display='none'" title="Click to enlarge" style="width:100%;max-width:260px;height:150px;object-fit:cover;border-radius:8px;margin-top:6px;cursor:pointer;background:#f1f5f9"/>`
       : "";
@@ -1008,7 +991,7 @@ export default function RouteMapPage() {
         ${p.description ? `<div style="font-size:13px;font-weight:700;color:#0f172a;margin-top:6px"><b>Observation:</b> ${escapeHtml(p.description)}</div>` : ""}
         ${p.remarks ? `<div style="font-size:13px;font-weight:700;color:#0f172a;margin-top:4px"><b>Remarks / Action:</b> ${escapeHtml(p.remarks)}</div>` : ""}
         <div style="font-size:11px;color:#64748b;margin-top:6px">${formatNePair(p.lat, p.lng)}</div>
-        ${editBtn}
+
         ${img}
       </div>`;
   };
@@ -2004,6 +1987,10 @@ export default function RouteMapPage() {
           photoUrl={annotate.url}
           reportId={annotate.reportId}
           photoId={annotate.photoId}
+          // Above the photo lightbox it is opened from, which sits at the
+          // maximum z-index; at the component's default it opened behind
+          // the photo and nothing appeared to happen.
+          zIndex={2147483647}
           onClose={() => setAnnotate(null)}
           onSaved={async () => {
             const reportId = annotate.reportId;

@@ -259,6 +259,7 @@ export default function PhotoAnnotator({
   photoId,
   onClose,
   onSaved,
+  zIndex,
 }: {
   photoUrl: string;
   reportId: string;
@@ -266,6 +267,13 @@ export default function PhotoAnnotator({
   photoId: string;
   onClose: () => void;
   onSaved?: (newUrl: string) => void;
+  /**
+   * Stacking order for the overlay. The default clears the points grid's
+   * own dialogs. A caller that opens this from ON TOP of something higher
+   * — the route map's photo lightbox sits at the maximum z-index — has to
+   * say so, or the editor opens BEHIND it and looks like a dead button.
+   */
+  zIndex?: number;
 }) {
   const [drawTool, setDrawTool] = useState<Stroke["tool"] | "move">("arrow");
   const [drawColor, setDrawColor] = useState("#FFFF00"); // Word's standard yellow
@@ -1399,7 +1407,7 @@ export default function PhotoAnnotator({
   const total = strokes.length;
 
   return (
-    <div style={S.overlay} onClick={onClose}>
+    <div style={{ ...S.overlay, ...(zIndex ? { zIndex } : null) }} onClick={onClose}>
       <div style={S.card} onClick={(e) => e.stopPropagation()}>
         <div style={S.head}>
           <strong style={{ fontSize: 15 }}>✏️ Draw on photo</strong>

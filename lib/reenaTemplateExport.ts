@@ -8202,39 +8202,204 @@ export async function generateReenaDocx(options: ExportOptions): Promise<ExportR
         // minimum legible size we leave the photo full-size on the next page
         // (texts are never truncated).
         const PAIR_STD_H_IN = 6.6 / GRID_ASPECT; // ≈4.24"
-        const SINGLE_STD_H_IN = 7.5 / GRID_ASPECT; // in-place single photo ≈4.82"
-        const PHOTO_FIT_USABLE_IN = 9.8; // A3-landscape body height minus margins + slack
-        // (9.8 not 10.1: the header now sits inside the red page border, so the
-        // body starts at 1520 twips instead of 1140 — ~0.26in less page height.)
+        // The in-place single photo renders at OBSERVATION_PHOTO_SIZE, which
+        // is 9.38 x 6.63in on the page — NOT the 4.82in this used to assume
+        // from a 7.5in width. Measuring an exported report settled it. The
+        // old figure said a photo would fit under almost any table, so the
+        // shrink below almost never ran and Word pushed the photo to the
+        // next page instead.
+        const SINGLE_STD_W_IN = OBSERVATION_PHOTO_SIZE[0] / 96;
+        const SINGLE_STD_H_IN = OBSERVATION_PHOTO_SIZE[1] / 96;
+        const SINGLE_ASPECT = SINGLE_STD_W_IN / SINGLE_STD_H_IN;
+        // A3 landscape is 11.69in tall. The body starts 1520 twips (1.056in)
+        // down - the header sits inside the red page border - and the footer
+        // and bottom margin take ~0.3in. The empty paragraph that carries the
+        // page break and the one between table and photo take ~0.17in each.
+        // That leaves ~9.99in for table + photo; 9.7 keeps a little slack for
+        // the renderer disagreeing with the measurement.
+        const PHOTO_FIT_USABLE_IN = 9.7;
         const PHOTO_FIT_MIN_H_IN = 2.3; // smaller than this → next page instead
-        const stripForEstimate = (s: unknown) =>
-          String(s ?? "")
-            .replace(/<[^>]+>/g, " ")
-            .replace(/\s+/g, " ")
-            .trim();
-        // Rough chars-per-line for the table's wrapping columns (OBSERVATION /
-        // REMARKS / LOCATION) at their widths; ~0.21" per text line.
-        const photoBudgetFor = (o: any): number => {
-          const locLines = Math.max(1, Math.ceil(stripForEstimate(o?.location).length / 22));
-          const lines = Math.max(
-            1,
-            Math.ceil(stripForEstimate(o?.observation).length / 58),
-            Math.ceil(stripForEstimate(o?.remarks).length / 40),
-            locLines
+        // ---- MEASURED PAGE FIT -------------------------------------------
+        //
+        // The old estimate guessed each table's height from the point's own
+        // text fields: characters per line, a flat line height. Every one of
+        // those guesses was wrong for this template. The cells are 16pt in
+        // columns 1.3-2.6in wide with 1.25-1.33 line spacing, so OBSERVATION
+        // wraps at ~22 characters, not the 58 that was assumed, and a line is
+        // ~0.34in, not 0.21in. The estimate therefore said a point fitted when
+        // it plainly did not, the shrink never ran, and Word pushed the photo
+        // onto the next page - table alone on one page, photo alone on the
+        // next.
+        //
+        // So measure the table that is actually in the document: real column
+        // widths, real cell margins, real font sizes, real line spacing, real
+        // icon and QR heights. Checked against an exported 15-point report,
+        // this flags exactly the two pages whose photo had spilled and leaves
+        // the other thirteen untouched.
+        const TWIPS_PER_IN = 1440;
+        const EMU_PER_IN = 914400;
+        /** Average glyph advance for mixed-case text, as a fraction of the font size. */
+        const CHAR_W_EM = 0.5;
+        /** Word's single-spaced line height for this face, as a multiple of the font size. */
+        const SINGLE_LINE_EM = 1.17;
+        /** Half-points assumed for a run that names no size. */
+        const DEFAULT_SZ = 32;
+        const numAttr = (m: RegExpExecArray | null, fallback: number): number =>
+          m ? Number(m[1]) : fallback;
+
+        /**
+         * Height in inches of one point table, as the document lays it out.
+         *
+         * `bodyScale` is the font scale applied to every row after the header,
+         * so the caller can ask "how tall would this be at 80% text?".
+         */
+        const measureTableHeightIn = (tblXml: string, bodyScale = 1): number => {
+          const gridCols = (tblXml.match(/<w:gridCol\b[^>]*w:w="(\d+)"/g) || []).map(
+            (g) => Number((/w:w="(\d+)"/.exec(g) || ["", "1200"])[1]) / TWIPS_PER_IN
           );
-          // The LOCATION cell also carries the 1.1in scan-for-location QR under
-          // the place name, so that cell — not the longest text — can be what
-          // sets the row height. Without this the photo below would be sized
-          // for a shorter table and spill onto the next page.
-          const qrH = o?.locationQrUrl ? 1.1 + 0.15 : 0;
-          const rowH = Math.max(
-            0.7,
-            lines * 0.21 + 0.16,
-            locLines * 0.21 + 0.16 + qrH
-          );
-          const tableH = 0.5 /* header row */ + rowH;
-          return PHOTO_FIT_USABLE_IN - tableH;
+          const rows = tblXml.match(/<w:tr\b[\s\S]*?<\/w:tr>/g) || [];
+          let total = 0;
+          rows.forEach((row, ri) => {
+            const scale = ri === 0 ? 1 : bodyScale; // the header never shrinks
+            const cells = row.match(/<w:tc[\s>][\s\S]*?<\/w:tc>/g) || [];
+            let tallest = 0;
+            cells.forEach((cell, ci) => {
+              const colW = (gridCols[ci] || 1.2) * TWIPS_PER_IN;
+              const wIn = numAttr(/<w:tcW\s+w:w="(\d+)"/.exec(cell), colW) / TWIPS_PER_IN;
+              const marXml = (/<w:tcMar>[\s\S]*?<\/w:tcMar>/.exec(cell) || [""])[0];
+              const marL = numAttr(/<w:left\s+w:w="(\d+)"/.exec(marXml), 70) / TWIPS_PER_IN;
+              const marR = numAttr(/<w:right\s+w:w="(\d+)"/.exec(marXml), 70) / TWIPS_PER_IN;
+              const marT = numAttr(/<w:top\s+w:w="(\d+)"/.exec(marXml), 60) / TWIPS_PER_IN;
+              const marB = numAttr(/<w:bottom\s+w:w="(\d+)"/.exec(marXml), 60) / TWIPS_PER_IN;
+              const textW = Math.max(0.3, wIn - marL - marR);
+              let h = marT + marB;
+              const paras = cell.match(/<w:p\b[^>]*\/>|<w:p\b[\s\S]*?<\/w:p>/g) || [];
+              for (const p of paras) {
+                const pt =
+                  (numAttr(/<w:sz\s+w:val="(\d+)"/.exec(p), DEFAULT_SZ) / 2) * scale;
+                const lineRaw = numAttr(/<w:spacing\b[^>]*w:line="(\d+)"/.exec(p), 0);
+                // Without w:lineRule the value is 240ths of a line, not twips.
+                const fixedRule = /w:lineRule="(?:exact|atLeast)"/.test(p);
+                const lineH =
+                  fixedRule && lineRaw
+                    ? lineRaw / TWIPS_PER_IN
+                    : (pt * SINGLE_LINE_EM * (lineRaw ? lineRaw / 240 : 1)) / 72;
+                const before = numAttr(/w:before="(\d+)"/.exec(p), 0) / TWIPS_PER_IN;
+                const after = numAttr(/w:after="(\d+)"/.exec(p), 0) / TWIPS_PER_IN;
+                // Pictures keep their size whatever happens to the text: the
+                // category icon and the scan-for-location QR both sit in cells
+                // of this table and can be what makes the row tall.
+                let imgH = 0;
+                for (const e of p.match(/<wp:extent\b[^>]*cy="(\d+)"/g) || [])
+                  imgH += Number((/cy="(\d+)"/.exec(e) || ["", "0"])[1]) / EMU_PER_IN;
+                const text = (p.match(/<w:t[^>]*>[^<]*<\/w:t>/g) || [])
+                  .map((t) => t.replace(/<[^>]+>/g, ""))
+                  .join("");
+                const cpl = Math.max(4, Math.floor(textW / ((pt * CHAR_W_EM) / 72)));
+                const breaks = (p.match(/<w:br\b/g) || []).length;
+                let lines = 0;
+                if (text.trim()) {
+                  lines = Math.max(1, Math.ceil(text.length / cpl)) + breaks;
+                } else if (!imgH) {
+                  lines = 1; // an empty paragraph still takes a line
+                }
+                h += lines * lineH + imgH + before + after;
+              }
+              if (h > tallest) tallest = h;
+            });
+            const trh = /<w:trHeight\b[^>]*w:val="(\d+)"/.exec(row);
+            if (trh) {
+              const pinned = Number(trh[1]) / TWIPS_PER_IN;
+              tallest = /w:hRule="exact"/.test(row) ? pinned : Math.max(tallest, pinned);
+            }
+            total += tallest;
+          });
+          return total;
         };
+
+        // Never below 70%: past that the report stops being readable, and a
+        // photo on the next page beats a table nobody can read.
+        const TEXT_SHRINK_FLOOR = 0.7;
+        // A photo this tall is already a good size on A3 - the paired photos
+        // are 4.67in - so the text is only shrunk when the space left under
+        // the table would give less than this. Short points, which is nearly
+        // all of them, keep their text at full size.
+        const PHOTO_FIT_GOOD_H_IN = 4.2;
+
+        // Space left for the photo under each point's table: measured in the
+        // pass below and keyed by the point it belongs to, so the photo pass
+        // further down sizes the picture to the same measurement the text was
+        // shrunk against.
+        const fitBudgetByObs = new Map<unknown, number>();
+        const photoBudgetFor = (o: unknown): number => {
+          const measured = fitBudgetByObs.get(o);
+          if (typeof measured === "number") return measured;
+          // No table matched this point: assume an ordinary two-row table
+          // rather than claiming the whole page is free.
+          return PHOTO_FIT_USABLE_IN - 2.5;
+        };
+
+        // ---- Keep each point's photo on that point's own page ------------
+        // When the photo will not fit under the measured table:
+        //   1. shrink the text - never below 70% - until the space left is
+        //      enough for a decent photo, then
+        //   2. shrink the photo to whatever is left (done in the photo pass
+        //      below, which reads the budget recorded here).
+        // Only the BODY rows shrink; the green header keeps its size so the
+        // column titles stay identical on every page. Texts are never cut.
+        try {
+          let scaledRows = 0;
+          let obsTableIdx = 0;
+          const SZ_FLOOR = 18; // 9pt - below this it stops being readable
+          const tblRe = /<w:tbl[\s\S]*?<\/w:tbl>/g;
+          let rebuilt = "";
+          let lastEnd = 0;
+          let tm: RegExpExecArray | null;
+          while ((tm = tblRe.exec(xml)) !== null) {
+            if (tm[0].indexOf("GPS LOCATION") === -1) continue; // not a point table
+            const o = observations[obsTableIdx];
+            obsTableIdx += 1;
+            if (!o) continue;
+            const natural = measureTableHeightIn(tm[0], 1);
+            let scale = 1;
+            if (PHOTO_FIT_USABLE_IN - natural < PHOTO_FIT_GOOD_H_IN) {
+              for (let step = 98; step >= TEXT_SHRINK_FLOOR * 100; step -= 2) {
+                scale = Math.max(TEXT_SHRINK_FLOOR, step / 100);
+                const left = PHOTO_FIT_USABLE_IN - measureTableHeightIn(tm[0], scale);
+                if (left >= PHOTO_FIT_GOOD_H_IN) break;
+              }
+            }
+            fitBudgetByObs.set(
+              o,
+              PHOTO_FIT_USABLE_IN - measureTableHeightIn(tm[0], scale)
+            );
+            if (scale >= 0.999) continue;
+            const firstBody = tm[0].indexOf("<w:tr>", tm[0].indexOf("<w:tr>") + 1);
+            if (firstBody === -1) continue;
+            const head = tm[0].slice(0, firstBody);
+            const body = tm[0]
+              .slice(firstBody)
+              .replace(
+                /<w:(sz|szCs) w:val="(\d+)"\s*\/>/g,
+                (_t: string, tag: string, v: string) =>
+                  `<w:${tag} w:val="${Math.max(SZ_FLOOR, Math.round(Number(v) * scale))}"/>`
+              );
+            rebuilt += xml.slice(lastEnd, tm.index) + head + body;
+            lastEnd = tm.index + tm[0].length;
+            scaledRows += 1;
+          }
+          if (scaledRows > 0) {
+            xml = rebuilt + xml.slice(lastEnd);
+            console.log(
+              "[text fit] shrank the text on " +
+                scaledRows +
+                " tall point(s) so the photo stays on the page"
+            );
+          }
+        } catch (fitErr) {
+          console.warn("[text fit] skipped - leaving the text at full size:", fitErr);
+        }
+
         const NO_BORDER =
           `<w:tcBorders>` +
             `<w:top w:val="none" w:sz="0" w:space="0" w:color="auto"/>` +
@@ -8379,12 +8544,13 @@ export async function generateReenaDocx(options: ExportOptions): Promise<ExportR
           const photoKey = String((obs as { photo?: unknown }).photo || "");
           const budget = photoBudgetFor(obs);
           if (!multiPhotoKeys.has(photoKey)) {
-            // Single photo rendered in place. Shrink it only when the table is
-            // tall enough to push the standard size off the page, and the
-            // shrunken photo stays legible.
-            if (budget < SINGLE_STD_H_IN - 0.05 && budget >= PHOTO_FIT_MIN_H_IN) {
+            // Single photo rendered in place. Shrink it to whatever space is
+            // left under the table, so it stays on the SAME page; only when
+            // even that would be too small to read does it go to the next
+            // page at full size.
+            if (budget < SINGLE_STD_H_IN - 0.02 && budget >= PHOTO_FIT_MIN_H_IN) {
               const newH = budget;
-              const newW = Math.min(7.5, newH * GRID_ASPECT);
+              const newW = Math.min(SINGLE_STD_W_IN, newH * SINGLE_ASPECT);
               const cyNew = Math.round(newH * 96) * PX_TO_EMU;
               const cxNew = Math.round(newW * 96) * PX_TO_EMU;
               const patched = pm[0]
@@ -8411,7 +8577,7 @@ export async function generateReenaDocx(options: ExportOptions): Promise<ExportR
           // Shrink the FIRST pair when the table is tall; below the minimum
           // size keep the standard size (Word moves it to the next page).
           let firstPairHIn: number | null = null;
-          if (budget < PAIR_STD_H_IN - 0.05 && budget >= PHOTO_FIT_MIN_H_IN) {
+          if (budget < PAIR_STD_H_IN - 0.02 && budget >= PHOTO_FIT_MIN_H_IN) {
             firstPairHIn = budget;
             firstPairsShrunk += 1;
           }
@@ -10388,7 +10554,12 @@ export async function generateReenaDocx(options: ExportOptions): Promise<ExportR
         ? stageSummaryOverride
         : categorySummary.map((c) => ({ label: c.categoryLabel, count: c.count }));
     const stageImageUrl = String(stageImageOverride?.imageUrl || "").trim();
-    if (STAGE_SUMMARY_ENABLED && (stageRows.length || stageImageUrl)) {
+    // The auto-computed TABLE stays off — the client dropped it from both
+    // reports. An uploaded Stage Summary IMAGE is a different thing: they
+    // put it there on purpose in the wizard, and it was being swallowed by
+    // the same flag.
+    const wantStageTable = STAGE_SUMMARY_ENABLED && stageRows.length > 0;
+    if (wantStageTable || stageImageUrl) {
       const zip = doc.getZip();
       const docFile = zip.file("word/document.xml");
       if (docFile) {
@@ -10427,11 +10598,12 @@ export async function generateReenaDocx(options: ExportOptions): Promise<ExportR
         // 24pt (sz 48) — the reference p8 heading "STAGE SUMMARY" is 24pt.
         const heading = `<w:p><w:pPr><w:pageBreakBefore/><w:spacing w:before="0" w:after="200" w:line="240" w:lineRule="auto"/></w:pPr><w:r><w:rPr><w:rFonts w:ascii="${FONT}" w:hAnsi="${FONT}"/><w:b/><w:bCs/><w:color w:val="163A2A"/><w:sz w:val="48"/><w:szCs w:val="48"/></w:rPr><w:t>Stage Summary</w:t></w:r></w:p>`;
 
-        // If the user uploaded a Stage-Summary image (e.g. a pie chart made
-        // elsewhere), show that image INSTEAD of the auto table. Embedded the
-        // same proven way as the route-locations stepper: add media + a
-        // relationship, size from the PNG's real aspect ratio via sharp.
-        let stageContent = table;
+        // The uploaded image replaces the table when there is one. With the
+        // table switched off, an image is the ONLY thing this section can
+        // show — so if it fails to embed there is nothing to fall back to
+        // and the whole section is skipped rather than printing a bare
+        // heading over empty space.
+        let stageContent = wantStageTable ? table : "";
         if (stageImageUrl) {
           try {
             const fetched = await fetchImageBuffer(stageImageUrl, "stageImage");
@@ -10487,10 +10659,16 @@ export async function generateReenaDocx(options: ExportOptions): Promise<ExportR
                 `</pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>`;
             }
           } catch (siErr) {
-            console.warn("[stage summary] image embed failed - falling back to table:", siErr);
+            console.warn("[stage summary] image embed failed:", siErr);
           }
         }
-        const block = heading + stageContent + `<w:p/>`;
+        if (!stageContent) {
+          console.warn(
+            "[stage summary] nothing to show - image missing or unusable:",
+            stageImageUrl
+          );
+        }
+        const block = stageContent ? heading + stageContent + `<w:p/>` : "";
         // Insert just BEFORE the first per-point observation table (header
         // contains "GPS LOCATION") so the order reads Hindrance → Stage Summary
         // → per-point observations. Because Hindrance was inserted just above
@@ -10515,7 +10693,7 @@ export async function generateReenaDocx(options: ExportOptions): Promise<ExportR
             insertAt = lastSectPr !== -1 ? lastSectPr : bodyClose;
           }
         }
-        if (insertAt > 0) {
+        if (block && insertAt > 0) {
           xml = xml.slice(0, insertAt) + block + xml.slice(insertAt);
           zip.file("word/document.xml", xml);
           if (gpsIdxS !== -1) injectedBeforeObservations = true;

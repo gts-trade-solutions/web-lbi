@@ -161,6 +161,89 @@ const COMMON_MISSPELLINGS: Record<string, string> = {
   hight: "height",
 };
 
+/**
+ * The real dictionary: Hunspell's English, via nspell.
+ *
+ * The bundled en_50k.txt is a SUBTITLE frequency list. It has no affix
+ * rules, so every inflection has to appear in it verbatim, and it carries
+ * what people actually type - "seperate", "occured", "untill", "alot" and
+ * "wich" are all in it as ordinary entries. Hunspell knows the affix rules
+ * and rejects all five.
+ *
+ * en_50k is still loaded, but only for what it is good at: ranking
+ * suggestions by how common the word actually is.
+ *
+ * null = tried and unavailable; the checker then falls back to the old
+ * edit-distance engine rather than silently passing everything.
+ */
+type Speller = {
+  correct: (word: string) => boolean;
+  suggest: (word: string) => string[];
+  add: (word: string) => void;
+  remove?: (word: string) => void;
+};
+let SPELL: Speller | null | undefined;
+
+function dictionaryFiles(): { aff: Buffer; dic: Buffer } | null {
+  const candidates = [
+    [path.join(process.cwd(), "lib", "data", "en.aff"), path.join(process.cwd(), "lib", "data", "en.dic")],
+    // Straight from the package, for a dev server started without the
+    // prebuild step having run.
+    [
+      path.join(process.cwd(), "node_modules", "dictionary-en", "index.aff"),
+      path.join(process.cwd(), "node_modules", "dictionary-en", "index.dic"),
+    ],
+  ];
+  for (const [affPath, dicPath] of candidates) {
+    try {
+      return { aff: fs.readFileSync(affPath), dic: fs.readFileSync(dicPath) };
+    } catch {
+      /* try the next location */
+    }
+  }
+  return null;
+}
+
+function loadSpell(): Speller | null {
+  if (SPELL !== undefined) return SPELL;
+  try {
+    // require, not import: nspell is CommonJS and this file is only ever
+    // run on the server.
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const nspell = require("nspell");
+    const files = dictionaryFiles();
+    if (!files) throw new Error("en.aff / en.dic not found");
+    const sp = nspell(files) as Speller;
+    // Survey vocabulary and British spellings. The dictionary is US
+    // English, so without these it flags kerb, metres, authorised,
+    // chainage and manoeuvrability on every report.
+    for (const w of EXTRA_WORDS) {
+      try {
+        sp.add(w);
+      } catch {
+        /* one bad word must not sink the dictionary */
+      }
+    }
+    // And these must stay WRONG even if the dictionary would take them.
+    for (const bad of Object.keys(COMMON_MISSPELLINGS)) {
+      try {
+        sp.remove?.(bad);
+      } catch {
+        /* ignore */
+      }
+    }
+    SPELL = sp;
+    console.log("[spellcheck] Hunspell dictionary loaded");
+  } catch (err) {
+    SPELL = null;
+    console.error(
+      "[spellcheck] Hunspell unavailable - falling back to the 50k word list:",
+      err
+    );
+  }
+  return SPELL;
+}
+
 const ALPHABET = "abcdefghijklmnopqrstuvwxyz";
 
 function edits1(word: string): Set<string> {
@@ -291,6 +374,31 @@ function rank(
     .slice(0, 6);
 }
 
+/**
+ * Order candidates by what a person probably meant: the same opening
+ * letter first (typists rarely get that wrong), then the commoner word.
+ */
+function rankByFrequency(
+  candidates: string[],
+  word: string,
+  dict: Map<string, number>
+): string[] {
+  return candidates
+    .slice(0, 24)
+    .map((c, i) => ({ c, i }))
+    .sort((a, b) => {
+      const af = a.c[0]?.toLowerCase() === word[0] ? 0 : 1;
+      const bf = b.c[0]?.toLowerCase() === word[0] ? 0 : 1;
+      if (af !== bf) return af - bf;
+      const freq =
+        (dict.get(b.c.toLowerCase()) || 0) - (dict.get(a.c.toLowerCase()) || 0);
+      if (freq !== 0) return freq;
+      return a.i - b.i; // keep Hunspell's order for the rest
+    })
+    .map((x) => x.c)
+    .slice(0, 6);
+}
+
 function dictSuggest(word: string): string[] {
   const cached = SUGGEST_CACHE.get(word);
   if (cached) return cached;
@@ -330,11 +438,16 @@ function dictSuggest(word: string): string[] {
 export function suggest(word: string, extra?: Set<string>): string[] {
   const dict = loadDict();
   const w = word.toLowerCase();
-  if (dict.has(w) || (extra && extra.has(w))) return [];
+  const sp = loadSpell();
+  const known = sp ? sp.correct(w) : dict.has(w);
+  if ((known && !COMMON_MISSPELLINGS[w]) || (extra && extra.has(w))) return [];
 
   // A known misspelling has exactly one right answer — lead with it.
   const fix = COMMON_MISSPELLINGS[w];
-  const fromDict = dictSuggest(w);
+  // Hunspell's own suggestions, re-ranked by how common the word really
+  // is: for "wich" it offers rich / which / wick, and only the frequency
+  // list knows which of those a person meant.
+  const fromDict = sp ? rankByFrequency(sp.suggest(w), w, dict) : dictSuggest(w);
   if (fix) {
     const rest = fromDict.filter((x) => x !== fix);
     return [fix, ...rest].slice(0, 6);
@@ -418,7 +531,12 @@ export function checkText(text: string, ignore?: string[]): Misspelling[] {
   // still reads the real surrounding characters.
   const raw = original.replace(NON_PROSE_RE, (m) => " ".repeat(m.length));
 
-  const isKnown = (w: string) => dict.has(w) || extra.has(w);
+  const sp = loadSpell();
+  // Hunspell knows the affix rules, so "culverts", "widening" and
+  // "realigned" need no stem guessing. The stem rules below only run for
+  // the fallback engine, which has no affix knowledge at all.
+  const isKnown = (w: string) =>
+    extra.has(w) || (sp ? sp.correct(w) : dict.has(w));
   const found = new Map<string, Misspelling>();
   let m: RegExpExecArray | null;
   WORD_RE.lastIndex = 0;
@@ -446,7 +564,7 @@ export function checkText(text: string, ignore?: string[]): Misspelling[] {
       // fall through to the finding below
     } else {
       if (isKnown(core)) continue;
-      if (stemIsKnown(core, isKnown)) continue;
+      if (!sp && stemIsKnown(core, isKnown)) continue;
     }
 
     // Key on the lowercase form so "Widht" and "widht" are one finding with a

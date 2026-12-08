@@ -51,3 +51,7 @@ env.bak.txt
 # Copied from node_modules by scripts/copy-maplibre-worker.mjs on every build,
 # so it always matches the installed maplibre-gl version.
 /public/maplibre-gl-worker.mjs
+
+# Copied from node_modules by scripts/copy-dictionary.mjs on every build.
+/lib/data/en.aff
+/lib/data/en.dic
