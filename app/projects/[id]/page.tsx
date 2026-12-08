@@ -5320,30 +5320,14 @@ export default function ProjectReportsPage() {
                                 disabled={!!vmSaving[r.id]}
                                 onChange={(e) => onChangeVM(r.id, e.target.value)}
                                 style={{
-                                  height: 38,
-                                  borderRadius: 14,
-                                  border: "1px solid #EAECF0",
-                                  padding: "0 12px",
-                                  fontWeight: 950,
-                                  background:
-                                    vmValue === "green"
-                                      ? "#EAFBF0"
-                                      : vmValue === "yellow"
-                                        ? "#FFFBEB"
-                                        : vmValue === "red"
-                                          ? "#FEF2F2"
-                                          : "#F2F4F7",
-                                  color:
-                                    vmValue === "green"
-                                      ? "#067647"
-                                      : vmValue === "yellow"
-                                        ? "#92400E"
-                                        : vmValue === "red"
-                                          ? "#B42318"
-                                          : "#475467",
+                                  ...pillSelect(vmValue || "", {
+                                    height: 30,
+                                    fontSize: 12,
+                                    minWidth: 104,
+                                    idleBg: "#F2F4F7",
+                                    idleFg: "#475467",
+                                  }),
                                   cursor: vmSaving[r.id] ? "not-allowed" : "pointer",
-                                  outline: "none",
-                                  minWidth: 130,
                                   opacity: vmSaving[r.id] ? 0.7 : 1,
                                 }}
                                 title="Update route difficulty"
@@ -5362,31 +5346,14 @@ export default function ProjectReportsPage() {
                                 disabled={!!riskSaving[r.id]}
                                 onChange={(e) => onChangeSummaryRisk(r.id, e.target.value)}
                                 style={{
-                                  height: 32,
-                                  borderRadius: 12,
-                                  border: "1px solid #EAECF0",
-                                  padding: "0 10px",
-                                  fontWeight: 900,
-                                  fontSize: 12,
-                                  background:
-                                    riskValue === "low"
-                                      ? "#EAFBF0"
-                                      : riskValue === "medium"
-                                        ? "#FFFBEB"
-                                        : riskValue === "high"
-                                          ? "#FEF2F2"
-                                          : "#F9FAFB",
-                                  color:
-                                    riskValue === "low"
-                                      ? "#067647"
-                                      : riskValue === "medium"
-                                        ? "#92400E"
-                                        : riskValue === "high"
-                                          ? "#B42318"
-                                          : "#667085",
+                                  ...pillSelect(riskValue || "", {
+                                    height: 30,
+                                    fontSize: 12,
+                                    minWidth: 104,
+                                    idleBg: "#F9FAFB",
+                                    idleFg: "#667085",
+                                  }),
                                   cursor: riskSaving[r.id] ? "not-allowed" : "pointer",
-                                  outline: "none",
-                                  minWidth: 130,
                                   opacity: riskSaving[r.id] ? 0.7 : 1,
                                 }}
                                 title="Risk shown in the Summary report's Score column (blank = automatic from the colour)"
@@ -6031,29 +5998,14 @@ function InsertReportModal({
             value={difficulty || ""}
             onChange={(e) => setDifficulty(vmDisplayToDb(e.target.value))}
             style={{
-              height: 44,
-              borderRadius: 14,
-              border: "1px solid #D0D5DD",
-              padding: "0 14px",
-              fontWeight: 950,
-              background:
-                difficulty === "green"
-                  ? "#EAFBF0"
-                  : difficulty === "yellow"
-                    ? "#FFFBEB"
-                    : difficulty === "red"
-                      ? "#FEF2F2"
-                      : "#fff",
-              color:
-                difficulty === "green"
-                  ? "#067647"
-                  : difficulty === "yellow"
-                    ? "#92400E"
-                    : difficulty === "red"
-                      ? "#B42318"
-                      : "#344054",
-              outline: "none",
-              cursor: "pointer",
+              ...pillSelect(difficulty || "", {
+                height: 36,
+                fontSize: 13,
+                minWidth: 126,
+                idleBg: "#fff",
+                idleFg: "#344054",
+                border: "1px solid #D0D5DD",
+              }),
             }}
             title="Set difficulty for new report"
           >
@@ -7172,29 +7124,14 @@ function EditReportModal({
             value={difficulty || ""}
             onChange={(e) => setDifficulty(vmDisplayToDb(e.target.value))}
             style={{
-              height: 44,
-              borderRadius: 14,
-              border: "1px solid #D0D5DD",
-              padding: "0 14px",
-              fontWeight: 950,
-              background:
-                difficulty === "green"
-                  ? "#EAFBF0"
-                  : difficulty === "yellow"
-                    ? "#FFFBEB"
-                    : difficulty === "red"
-                      ? "#FEF2F2"
-                      : "#fff",
-              color:
-                difficulty === "green"
-                  ? "#067647"
-                  : difficulty === "yellow"
-                    ? "#92400E"
-                    : difficulty === "red"
-                      ? "#B42318"
-                      : "#344054",
-              outline: "none",
-              cursor: "pointer",
+              ...pillSelect(difficulty || "", {
+                height: 36,
+                fontSize: 13,
+                minWidth: 126,
+                idleBg: "#fff",
+                idleFg: "#344054",
+                border: "1px solid #D0D5DD",
+              }),
             }}
             title="Set route difficulty"
           >
@@ -9901,6 +9838,64 @@ function ManualPointsModal({
     </div>
   );
 }
+
+/** Tone colours shared by the difficulty (green / yellow / red) and the
+ *  summary-risk (low / medium / high) dropdowns. */
+const PILL_TONES: Record<string, { bg: string; fg: string }> = {
+  green: { bg: "#EAFBF0", fg: "#067647" },
+  yellow: { bg: "#FFFBEB", fg: "#92400E" },
+  red: { bg: "#FEF2F2", fg: "#B42318" },
+  low: { bg: "#EAFBF0", fg: "#067647" },
+  medium: { bg: "#FFFBEB", fg: "#92400E" },
+  high: { bg: "#FEF2F2", fg: "#B42318" },
+};
+
+/**
+ * The compact coloured dropdown used for difficulty and risk.
+ *
+ * The arrow is drawn into the control rather than left to the browser.
+ * Chrome's own arrow is grey, sits hard against the border and gets clipped
+ * in a narrow table cell, so the control read as a plain coloured label and
+ * nobody could tell it was a dropdown. Room is reserved for the arrow on the
+ * right, and it takes the same colour as the text.
+ */
+const pillSelect = (
+  value: string,
+  o: {
+    height: number;
+    fontSize: number;
+    minWidth?: number;
+    idleBg: string;
+    idleFg: string;
+    border?: string;
+  }
+): React.CSSProperties => {
+  const tone = PILL_TONES[value] || { bg: o.idleBg, fg: o.idleFg };
+  const big = o.height >= 36;
+  const arrow = encodeURIComponent(
+    `<svg xmlns="http://www.w3.org/2000/svg" width="12" height="8" viewBox="0 0 12 8"><path d="M1 1.6 6 6.4 11 1.6" fill="none" stroke="${tone.fg}" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/></svg>`
+  );
+  return {
+    height: o.height,
+    minWidth: o.minWidth,
+    borderRadius: 10,
+    border: o.border || "1px solid #EAECF0",
+    padding: big ? "0 30px 0 12px" : "0 26px 0 10px",
+    fontWeight: 800,
+    fontSize: o.fontSize,
+    backgroundColor: tone.bg,
+    color: tone.fg,
+    outline: "none",
+    cursor: "pointer",
+    appearance: "none",
+    WebkitAppearance: "none",
+    MozAppearance: "none",
+    backgroundImage: `url("data:image/svg+xml,${arrow}")`,
+    backgroundRepeat: "no-repeat",
+    backgroundPosition: big ? "right 11px center" : "right 9px center",
+    backgroundSize: "11px 7px",
+  };
+};
 
 const locStyles: Record<string, React.CSSProperties> = {
   circle: { width: 12, height: 12, borderRadius: 999, border: "2px solid #111", background: "#fff" },
