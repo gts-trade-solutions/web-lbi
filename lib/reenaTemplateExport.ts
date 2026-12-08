@@ -1578,44 +1578,160 @@ function conclusionSanitizeInline(t: string): string {
 }
 
 /** Character formatting carried through a conclusion block. */
-type ConclusionFmt = { b: boolean; i: boolean; u: boolean; s: boolean };
+type ConclusionFmt = {
+  b: boolean;
+  i: boolean;
+  u: boolean;
+  s: boolean;
+  /** Marker-pen background, as RRGGBB. Empty = none. */
+  hi: string;
+  /** Text colour, as RRGGBB. Empty = the default body colour. */
+  fg: string;
+};
+
+/** Word's named highlight colours, so a marker reads as a marker in Word. */
+const WORD_HIGHLIGHTS: Record<string, string> = {
+  // Quoted keys: a bare 00FF00 is a numeric literal, not a string, and TS
+  // rejects it outright.
+  "FFFF00": "yellow",
+  "00FF00": "green",
+  "00FFFF": "cyan",
+  "FF00FF": "magenta",
+  "0000FF": "blue",
+  "FF0000": "red",
+  "000080": "darkBlue",
+  "008080": "darkCyan",
+  "008000": "darkGreen",
+  "800080": "darkMagenta",
+  "800000": "darkRed",
+  "808000": "darkYellow",
+  "808080": "darkGray",
+  "C0C0C0": "lightGray",
+  "000000": "black",
+};
+
+/** CSS colour (name, #hex or rgb()) to RRGGBB. Empty when unusable. */
+function cssColorToHex(value: string): string {
+  const v = String(value || "").trim().toLowerCase();
+  if (!v || v === "transparent" || v === "initial" || v === "inherit" || v === "none") return "";
+  const named: Record<string, string> = {
+    yellow: "FFFF00", red: "FF0000", lime: "00FF00", green: "008000",
+    aqua: "00FFFF", cyan: "00FFFF", blue: "0000FF", fuchsia: "FF00FF",
+    magenta: "FF00FF", white: "FFFFFF", black: "000000", gray: "808080",
+    grey: "808080", silver: "C0C0C0", orange: "FFA500", navy: "000080",
+    teal: "008080", purple: "800080", maroon: "800000", olive: "808000",
+  };
+  if (named[v]) return named[v];
+  const rgb = v.match(/rgba?\(\s*(\d+)[\s,]+(\d+)[\s,]+(\d+)/);
+  if (rgb) {
+    const hex = (n: string) =>
+      Math.max(0, Math.min(255, parseInt(n, 10) || 0))
+        .toString(16)
+        .padStart(2, "0");
+    return (hex(rgb[1]) + hex(rgb[2]) + hex(rgb[3])).toUpperCase();
+  }
+  const hex6 = v.match(/^#?([0-9a-f]{6})$/);
+  if (hex6) return hex6[1].toUpperCase();
+  const hex3 = v.match(/^#?([0-9a-f])([0-9a-f])([0-9a-f])$/);
+  if (hex3) return (hex3[1] + hex3[1] + hex3[2] + hex3[2] + hex3[3] + hex3[3]).toUpperCase();
+  return "";
+}
+
+/** Read background / text colour off a <span>, <font> or <mark> tag. */
+function inlineColorsOf(tag: string, attrs: string): { hi: string; fg: string } {
+  if (tag === "mark") return { hi: "FFFF00", fg: "" };
+  const a = String(attrs || "");
+  const bg = a.match(/background(?:-color)?\s*:\s*([^;"']+)/i);
+  // The leading boundary stops this matching the "color" inside
+  // "background-color".
+  const fg = a.match(/(?:^|[;\s"'])color\s*:\s*([^;"']+)/i);
+  const fgAttr = a.match(/\bcolor\s*=\s*["']?([^"'\s>]+)/i);
+  return {
+    hi: bg ? cssColorToHex(bg[1]) : "",
+    fg: fg ? cssColorToHex(fg[1]) : fgAttr ? cssColorToHex(fgAttr[1]) : "",
+  };
+}
 
 // Convert the inline part of a conclusion block into Word runs, tracking the
 // character formatting the editor's toolbar can apply: bold, italic,
-// underline and strikethrough, plus hard line breaks. Every tag listed here
-// is one the toolbar emits, so what the user sees in the box is what Word
-// renders. Anything else is dropped by conclusionSanitizeInline.
-function conclusionInlineRunsToOoxml(inner: string, sz: number): string {
+// underline, strikethrough, highlight and text colour, plus hard line
+// breaks. Every tag listed here is one the toolbar emits (or a paste brings
+// in); anything else is dropped by conclusionSanitizeInline.
+/**
+ * src -> ready-made <w:r>…<w:drawing>…</w:r> for an image the user put in
+ * the Conclusion. Built by the caller, which is the only place with the
+ * zip to register the media part in.
+ */
+type ConclusionImages = Map<string, string>;
+
+function conclusionInlineRunsToOoxml(
+  inner: string,
+  sz: number,
+  images?: ConclusionImages
+): string {
   const runText = (t: string, f: ConclusionFmt): string => {
     const safe = conclusionSanitizeInline(t);
     if (!safe) return "";
+    // A named highlight is a real Word marker pen; anything else falls back
+    // to run shading, which takes any colour and still prints as one.
+    const named = f.hi ? WORD_HIGHLIGHTS[f.hi] : "";
+    const highlight = f.hi
+      ? named
+        ? `<w:highlight w:val="${named}"/>`
+        : `<w:shd w:val="clear" w:color="auto" w:fill="${f.hi}"/>`
+      : "";
     return (
       `<w:r><w:rPr>` +
       (f.b ? "<w:b/><w:bCs/>" : "") +
       (f.i ? "<w:i/><w:iCs/>" : "") +
       (f.u ? '<w:u w:val="single"/>' : "") +
       (f.s ? "<w:strike/>" : "") +
-      `<w:color w:val="111111"/><w:sz w:val="${sz}"/><w:szCs w:val="${sz}"/></w:rPr>` +
+      highlight +
+      `<w:color w:val="${f.fg || "111111"}"/><w:sz w:val="${sz}"/><w:szCs w:val="${sz}"/></w:rPr>` +
       `<w:t xml:space="preserve">${safe}</w:t></w:r>`
     );
   };
   let out = "";
-  const fmt: ConclusionFmt = { b: false, i: false, u: false, s: false };
+  const fmt: ConclusionFmt = { b: false, i: false, u: false, s: false, hi: "", fg: "" };
+  // <span>/<font>/<mark> nest and each may set a colour, so they need a
+  // stack rather than a flag: closing the inner one must restore the outer.
+  const colorStack: Array<{ hi: string; fg: string }> = [];
+  const applyStack = () => {
+    let hi = "";
+    let fg = "";
+    for (const c of colorStack) {
+      if (c.hi) hi = c.hi;
+      if (c.fg) fg = c.fg;
+    }
+    fmt.hi = hi;
+    fmt.fg = fg;
+  };
   let last = 0;
   // Attributes are allowed on the tag (<b style=...> from a paste). The
   // word boundary stops "b" matching the "b" of <br> and "s" the "s" of
   // <strike> or <span>.
-  const tokenRe = /<\/?(strong|b|em|i|u|s|strike|del|br)\b[^>]*>/gi;
+  const tokenRe = /<\/?(strong|b|em|i|u|s|strike|del|br|mark|span|font|img)\b([^>]*)>/gi;
   let m: RegExpExecArray | null;
   while ((m = tokenRe.exec(inner)) !== null) {
     out += runText(inner.slice(last, m.index).replace(/\s+/g, " "), { ...fmt });
     const tag = m[1].toLowerCase();
     const open = m[0][1] !== "/"; // "<strong>" opens, "</strong>" closes
-    if (tag === "br") out += "<w:r><w:br/></w:r>";
+    if (tag === "img") {
+      // Self-closing; only the opening form carries the src.
+      if (open && images) {
+        const srcM = String(m[2] || "").match(/\bsrc\s*=\s*["']([^"']+)["']/i);
+        const drawing = srcM ? images.get(srcM[1]) : "";
+        if (drawing) out += drawing;
+      }
+    } else if (tag === "br") out += "<w:r><w:br/></w:r>";
     else if (tag === "strong" || tag === "b") fmt.b = open;
     else if (tag === "em" || tag === "i") fmt.i = open;
     else if (tag === "u") fmt.u = open;
-    else fmt.s = open; // s / strike / del
+    else if (tag === "mark" || tag === "span" || tag === "font") {
+      if (open) colorStack.push(inlineColorsOf(tag, m[2] || ""));
+      else colorStack.pop();
+      applyStack();
+    } else fmt.s = open; // s / strike / del
     last = tokenRe.lastIndex;
   }
   out += runText(inner.slice(last).replace(/\s+/g, " "), { ...fmt });
@@ -1626,10 +1742,22 @@ function conclusionInlineRunsToOoxml(inner: string, sz: number): string {
 // sub-headers, bullet AND numbered lists, and the alignment set from the
 // editor's toolbar - instead of one flat run (or a blank page when the saved
 // value is empty).
-function conclusionHtmlToOoxml(html: string): string {
-  // 16pt (sz 32) — the reference report's Conclusion & Certification page sets
-  // every body line and bullet at 16pt. 11pt read far too small on A3.
-  const BODY = 32;
+/**
+ * HTML (from either editable box) to Word paragraphs.
+ *
+ * `sizeHalfPoints` because the two sections are not the same size in the
+ * reference report: the Conclusion page is 16pt, the Route Summary on the
+ * OBSERVATIONS page is 18pt.
+ */
+function conclusionHtmlToOoxml(
+  html: string,
+  sizeHalfPoints = 32,
+  images?: ConclusionImages
+): string {
+  // 16pt (sz 32) by default — the reference report's Conclusion &
+  // Certification page sets every body line and bullet at 16pt. 11pt read
+  // far too small on A3.
+  const BODY = sizeHalfPoints;
   const src = String(html || "");
   const paras: string[] = [];
   // <p> and <div> are paragraph blocks (contentEditable emits <div> for new
@@ -1670,7 +1798,7 @@ function conclusionHtmlToOoxml(html: string): string {
           `<w:p><w:pPr><w:spacing w:before="0" w:after="40" w:line="264" w:lineRule="auto"/>` +
             `<w:ind w:left="360" w:hanging="220"/></w:pPr>` +
             bullet +
-            conclusionInlineRunsToOoxml(li[1], BODY) +
+            conclusionInlineRunsToOoxml(li[1], BODY, images) +
             `</w:p>`
         );
       }
@@ -1685,7 +1813,7 @@ function conclusionHtmlToOoxml(html: string): string {
       const jc = chosen || (/<br\b/i.test(inner) ? "left" : "both");
       paras.push(
         `<w:p><w:pPr><w:spacing w:before="0" w:after="120" w:line="264" w:lineRule="auto"/><w:jc w:val="${jc}"/></w:pPr>` +
-          conclusionInlineRunsToOoxml(inner, BODY) +
+          conclusionInlineRunsToOoxml(inner, BODY, images) +
           `</w:p>`
       );
     }
@@ -3621,6 +3749,12 @@ export async function generateReenaDocx(options: ExportOptions): Promise<ExportR
     distance?: string;
     keyLocations?: string;
     flowChartUrl?: string;
+    /**
+     * The Route Summary section as the user edited it. When set it REPLACES
+     * the generated A/B paragraphs — the client wanted to reword the
+     * section, not only fill in its four values. Empty = generate it.
+     */
+    bodyHtml?: string;
   } | null = null;
   let hindranceOverride: {
     rows?: { hindrance?: string; solution?: string }[];
@@ -4253,6 +4387,9 @@ export async function generateReenaDocx(options: ExportOptions): Promise<ExportR
   // ALL GA drawing images (not just the first). They live in
   // project_route_page_images keyed to the route page; the single-row
   // project_ga_drawings table only ever keeps the first one.
+  // The order the Diagrams step lists the four slots in, and therefore the
+  // order the report prints them in.
+  const GA_SLOT_PRINT_ORDER = ["GAWOL", "GAWL", "TURN", "STAB"];
   let gaImageUrls: string[] = [];
   // File names run parallel to gaImageUrls. Each diagram file name carries a
   // short slot tag (e.g. "GAWOL__…") written by the Diagrams wizard, so the
@@ -4308,6 +4445,38 @@ export async function generateReenaDocx(options: ExportOptions): Promise<ExportR
     if (!gaImageUrls.length && gaImageUrl) {
       gaImageUrls = [gaImageUrl];
       gaImageNames = [""];
+    }
+
+    // Print the diagrams in the order the Diagrams step LISTS them, not the
+    // order they were uploaded in. Both queries above order by created_at,
+    // so adding the Turning Circle first, or replacing one slot a week
+    // later, put the report's diagrams out of order. The wizard writes a
+    // slot tag into each file name (GAWOL__, GAWL__, TURN__, STAB__), so
+    // sort on that.
+    if (gaImageUrls.length > 1) {
+      const slotRank = (name: string): number => {
+        const m = String(name || "").match(/^([A-Z]{3,6})__/);
+        const at = m ? GA_SLOT_PRINT_ORDER.indexOf(m[1]) : -1;
+        // Untagged diagrams (saved before slot tagging) keep their own
+        // order, after the tagged ones. When NOTHING is tagged every rank
+        // matches and the sort is a no-op, so old projects are untouched.
+        return at === -1 ? GA_SLOT_PRINT_ORDER.length : at;
+      };
+      const ordered = gaImageUrls
+        .map((url, i) => ({ url, name: gaImageNames[i] || "", i }))
+        .sort((a, b) => {
+          const ra = slotRank(a.name);
+          const rb = slotRank(b.name);
+          if (ra !== rb) return ra - rb;
+          return a.i - b.i; // stable within a slot
+        });
+      const changed = ordered.some((x, i) => x.i !== i);
+      gaImageUrls = ordered.map((x) => x.url);
+      gaImageNames = ordered.map((x) => x.name);
+      if (changed) {
+        console.log("[export actual] diagrams reordered to the Diagrams step order:",
+          gaImageNames.map((n) => n.split("__")[0] || "(untagged)"));
+      }
     }
   }
 
@@ -4397,7 +4566,65 @@ export async function generateReenaDocx(options: ExportOptions): Promise<ExportR
     }
     conclusionHtmlResolved = buildStandardConclusionHtml(concFrom, concTo);
   }
-  const conclusionBodyOoxml = conclusionHtmlToOoxml(conclusionHtmlResolved);
+  // Images the user placed in the Conclusion. Optional — a conclusion with
+  // none behaves exactly as before. Fetched here; registered in the zip and
+  // turned into OOXML at the injection site, which is the only place with
+  // the document to put them in.
+  const conclusionImageSrcs: string[] = [];
+  {
+    const imgRe = /<img\b[^>]*\bsrc\s*=\s*["']([^"']+)["'][^>]*>/gi;
+    let im: RegExpExecArray | null;
+    while ((im = imgRe.exec(conclusionHtmlResolved)) !== null) {
+      const src = im[1];
+      if (src && !conclusionImageSrcs.includes(src)) conclusionImageSrcs.push(src);
+    }
+  }
+  const conclusionImageData = new Map<
+    string,
+    { buffer: Buffer; ext: string; contentType: string; emuW: number; emuH: number }
+  >();
+  for (const src of conclusionImageSrcs) {
+    try {
+      const f = await fetchImageBuffer(src, "conclusionImage");
+      if (!f || !Buffer.isBuffer(f.buffer) || !f.buffer.length) {
+        console.warn("[conclusion image] could not be fetched - skipping:", src);
+        continue;
+      }
+      const prepared = await prepareFlowChartImage(f.buffer, f.contentType);
+      if (!prepared) {
+        console.warn("[conclusion image] unusable format - skipping:", src);
+        continue;
+      }
+      // Modest on the page: the Conclusion is prose, so an image sits
+      // inside the text column rather than filling the A3 sheet.
+      const EMU_IN = 914400;
+      const MAX_W = 7.0;
+      const MAX_H = 5.0;
+      let wIn = MAX_W;
+      let hIn = 4.0;
+      if (prepared.width > 0 && prepared.height > 0) {
+        hIn = wIn * (prepared.height / prepared.width);
+        if (hIn > MAX_H) {
+          hIn = MAX_H;
+          wIn = hIn * (prepared.width / prepared.height);
+        }
+      }
+      conclusionImageData.set(src, {
+        buffer: prepared.buffer,
+        ext: prepared.ext,
+        contentType: prepared.contentType,
+        emuW: Math.round(wIn * EMU_IN),
+        emuH: Math.round(hIn * EMU_IN),
+      });
+      console.log("[conclusion image] ready", {
+        src,
+        pixels: prepared.width + "x" + prepared.height,
+        inches: wIn.toFixed(2) + " x " + hIn.toFixed(2),
+      });
+    } catch (err) {
+      console.warn("[conclusion image] load failed - skipping:", src, err);
+    }
+  }
   const dateDot = formatSurveyDate(reports, ".");
   const dateDash = formatSurveyDate(reports, "-");
 
@@ -6557,14 +6784,19 @@ export async function generateReenaDocx(options: ExportOptions): Promise<ExportR
               flowChartPara = "";
             }
           }
+          // Same rule as the detail report: the user's wording wins.
+          const editedSummary = String(observationSummaryOverride?.bodyHtml || "").trim();
+          const summaryBody = editedSummary
+            ? conclusionHtmlToOoxml(editedSummary, 36)
+            : bodyP("Route Summary", { bold: true }) +
+              bodyP("A. Surveyed Route:", { bold: true }) +
+              bodyP(surveyedRouteLine) +
+              bodyP(distanceLine) +
+              bodyP("B. Key Locations:", { bold: true }) +
+              bodyP(ovKeyLocs || keyLocs || "-");
           const observationsBlock =
             headingP("OBSERVATIONS:") +
-            bodyP("Route Summary", { bold: true }) +
-            bodyP("A. Surveyed Route:", { bold: true }) +
-            bodyP(surveyedRouteLine) +
-            bodyP(distanceLine) +
-            bodyP("B. Key Locations:", { bold: true }) +
-            bodyP(ovKeyLocs || keyLocs || "-") +
+            summaryBody +
             flowChartPara +
             spacer;
 
@@ -8359,6 +8591,64 @@ export async function generateReenaDocx(options: ExportOptions): Promise<ExportR
       // Certification body (bold sub-headers + bullet lists). If the sentinel
       // is missing, nothing changes (safe no-op).
       try {
+        // Register any images the user placed in the Conclusion, then build
+        // the body. This has to happen HERE rather than where the html was
+        // resolved: a picture needs a media part and a relationship, and
+        // the zip only exists after the render.
+        const conclusionImages = new Map<string, string>();
+        if (conclusionImageData.size) {
+          try {
+            const ctFileCi = renderedZip.file("[Content_Types].xml");
+            let ctXmlCi = ctFileCi ? ctFileCi.asText() : "";
+            const relsFileCi = renderedZip.file("word/_rels/document.xml.rels");
+            let relsXmlCi = relsFileCi ? relsFileCi.asText() : "";
+            let ci = 0;
+            conclusionImageData.forEach((img, src) => {
+              const rId = `rIdConclImg${ci}`;
+              const media = `word/media/conclusion_${ci}.${img.ext}`;
+              ci += 1;
+              renderedZip.file(media, img.buffer);
+              if (ctXmlCi && ctXmlCi.indexOf('Extension="' + img.ext + '"') === -1) {
+                ctXmlCi = ctXmlCi.replace(
+                  "</Types>",
+                  `<Default Extension="${img.ext}" ContentType="${img.contentType}"/></Types>`
+                );
+              }
+              if (relsXmlCi && !relsXmlCi.includes(`Id="${rId}"`)) {
+                relsXmlCi = relsXmlCi.replace(
+                  "</Relationships>",
+                  `<Relationship Id="${rId}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="${media.replace("word/", "")}"/></Relationships>`
+                );
+              }
+              conclusionImages.set(
+                src,
+                `<w:r><w:drawing><wp:inline distT="0" distB="0" distL="0" distR="0">` +
+                  `<wp:extent cx="${img.emuW}" cy="${img.emuH}"/>` +
+                  `<wp:docPr id="${9600 + ci}" name="Conclusion image ${ci}"/>` +
+                  `<a:graphic xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">` +
+                  `<a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture">` +
+                  `<pic:pic xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture">` +
+                  `<pic:nvPicPr><pic:cNvPr id="0" name=""/><pic:cNvPicPr/></pic:nvPicPr>` +
+                  `<pic:blipFill><a:blip xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" r:embed="${rId}"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill>` +
+                  `<pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="${img.emuW}" cy="${img.emuH}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr>` +
+                  `</pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r>`
+              );
+            });
+            if (ctXmlCi) renderedZip.file("[Content_Types].xml", ctXmlCi);
+            if (relsXmlCi) renderedZip.file("word/_rels/document.xml.rels", relsXmlCi);
+            console.log("[conclusion image] embedded", conclusionImages.size);
+          } catch (imgErr) {
+            // The words matter more than the pictures: on any failure the
+            // conclusion still goes in, just without them.
+            console.warn("[conclusion image] embed failed - text only:", imgErr);
+            conclusionImages.clear();
+          }
+        }
+        const conclusionBodyOoxml = conclusionHtmlToOoxml(
+          conclusionHtmlResolved,
+          32,
+          conclusionImages
+        );
         const sentIdx = xml.indexOf(CONCLUSION_SENTINEL);
         if (sentIdx >= 0 && conclusionBodyOoxml) {
           const pStart = xml.lastIndexOf("<w:p>", sentIdx);
@@ -8368,6 +8658,7 @@ export async function generateReenaDocx(options: ExportOptions): Promise<ExportR
             xml = xml.slice(0, pStart) + conclusionBodyOoxml + xml.slice(pEnd);
             console.log("[DOCX CONCLUSION BODY INJECTED]", {
               paras: (conclusionBodyOoxml.match(/<w:p\b/g) || []).length,
+              images: conclusionImages.size,
             });
           }
         }
@@ -9896,14 +10187,21 @@ export async function generateReenaDocx(options: ExportOptions): Promise<ExportR
             }
           }
 
+          // The user's own wording wins. Otherwise build the standard
+          // section from the four values, exactly as before. 18pt (sz 36)
+          // either way, matching the reference report's OBSERVATIONS page.
+          const editedRS = String(observationSummaryOverride?.bodyHtml || "").trim();
+          const summaryBodyRS = editedRS
+            ? conclusionHtmlToOoxml(editedRS, 36)
+            : bodyP("Route Summary", { bold: true }) +
+              bodyP("A. Surveyed Route:", { bold: true }) +
+              bodyP(surveyedRouteLineRS) +
+              bodyP(distanceLineRS) +
+              bodyP("B. Key Locations:", { bold: true }) +
+              bodyP(ovKeyLocsRS || keyLocsRS || "-");
           const blockRS =
             headingP("OBSERVATIONS:", true) +
-            bodyP("Route Summary", { bold: true }) +
-            bodyP("A. Surveyed Route:", { bold: true }) +
-            bodyP(surveyedRouteLineRS) +
-            bodyP(distanceLineRS) +
-            bodyP("B. Key Locations:", { bold: true }) +
-            bodyP(ovKeyLocsRS || keyLocsRS || "-") +
+            summaryBodyRS +
             flowChartParaRS +
             `<w:p/>`;
 
@@ -9953,7 +10251,16 @@ export async function generateReenaDocx(options: ExportOptions): Promise<ExportR
     // Opt-in: the Hindrance Solutions section only appears once the user has
     // saved it in the setup wizard (an override exists). This keeps existing
     // reports unchanged until the section is deliberately filled in.
-    if (!summaryMode && hindranceOverride) {
+    //
+    // BOTH reports get it. It used to be detail-only, so editing Hindrance in
+    // the wizard corrected the detail report and left the Summary report
+    // saying something different — the same project, two answers.
+    //
+    // The anchor works in either: it inserts before the <w:tbl> nearest
+    // above the first "GPS LOCATION", and in summary mode the category and
+    // mitigation tables have already closed by then, so that is the first
+    // POINT table and this lands after the summary block, not inside it.
+    if (hindranceOverride) {
       const hRows = (hindranceOverride?.rows && hindranceOverride.rows.length
         ? hindranceOverride.rows
         : STANDARD_HINDRANCE_ROWS

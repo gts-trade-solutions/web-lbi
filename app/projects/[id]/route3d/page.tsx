@@ -927,21 +927,28 @@ export default function RouteMapPage() {
       if (!p || isShare) return;
       stopAnim();
       infoRef.current?.close?.();
-      setEditErr(null);
-      setEdit({
-        id: p.id,
-        n: p.n,
-        category: p.category,
-        description: p.description,
-        remarks: p.remarks,
-        difficulty: p.difficulty,
-      });
+      openPointEditor(p);
     };
     return () => {
       delete (window as any).__route3dEdit;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [points, isShare]);
+
+  // Open the point editor. Both the pin popup and the photo lightbox use
+  // this, so they can never drift apart.
+  const openPointEditor = (p: ReportPoint | null | undefined) => {
+    if (!p || isShare) return;
+    setEditErr(null);
+    setEdit({
+      id: p.id,
+      n: p.n,
+      category: p.category,
+      description: p.description,
+      remarks: p.remarks,
+      difficulty: p.difficulty,
+    });
+  };
 
   const saveEdit = async () => {
     if (!edit || editBusy) return;
@@ -1071,12 +1078,10 @@ export default function RouteMapPage() {
           if (!p) return;
           focusedRef.current = i;
           setCurrent(i);
-          map.panTo({ lat: p.lat, lng: p.lng });
-          map.setZoom(Math.max(map.getZoom() || 0, 16));
-          // Shift the view so the marker sits below centre — the tall popup
-          // (photo + remarks) then fits on screen instead of being clipped
-          // at the top edge.
-          map.panBy(0, -140);
+          // One move: centre, zoom and the downward offset together. The
+          // marker sits 140px below centre so the tall popup (photo +
+          // remarks) has room above it instead of being clipped.
+          map.focusOn({ lat: p.lat, lng: p.lng }, 16, 140);
           info.setContent(infoHtml(p, photoCacheRef.current[p.id] ?? null));
           info.open(map.raw, markersRef.current[i]);
           const url = await fetchFirstPhoto(p.id);
@@ -1095,10 +1100,8 @@ export default function RouteMapPage() {
           focusedRef.current = i;
           setCurrent(i);
           if (pan) {
-            map.panTo({ lat: p.lat, lng: p.lng });
-            map.setZoom(Math.max(map.getZoom() || 0, 14));
-            // Small downward shift so the name box isn't clipped at the top.
-            map.panBy(0, -60);
+            // Small downward offset so the name box is not clipped at the top.
+            map.focusOn({ lat: p.lat, lng: p.lng }, 14, 60);
           }
           // Show the real place name; if a point has none, fall back to its
           // category, then a neutral "Stop N" — never the bare word "Location".
@@ -1186,9 +1189,14 @@ export default function RouteMapPage() {
           return marker;
         });
 
-        // Route line through the points — road-following via Directions when
-        // possible. Store g/path/lines so the line can be redrawn slowly
-        // during the Locations tour.
+        // Usable NOW: the pins and the popup are up. The Points list is
+        // disabled until `ready`, and this used to be set only after routing
+        // had finished — so every ORS round trip was time the user could see
+        // the map but not click a report on it.
+        setReady(true);
+
+        // The route line. Drawn independently of everything above, so a slow
+        // or failing routing call never holds up the rest of the page.
         const routeInfo = await drawRoute(
           map,
           points,
@@ -1252,7 +1260,6 @@ export default function RouteMapPage() {
           const ri = points.findIndex((p) => p.id === refocusId);
           if (ri >= 0) focus(ri);
         }
-        setReady(true);
       } catch (e: any) {
         console.error("[routemap] init failed:", e);
         if (!cancelled) {
@@ -1810,6 +1817,20 @@ export default function RouteMapPage() {
                   ) : null}
                 </div>
 
+                {/* Correct the point itself without leaving the photo. The
+                    same dialog the pin popup opens. */}
+                {!isShare && lp ? (
+                  <div style={styles.drawPanel}>
+                    <button
+                      style={styles.drawBtn}
+                      onClick={() => openPointEditor(lp)}
+                      title="Edit this point's category, observation, remarks and difficulty"
+                    >
+                      ✏️ Edit details
+                    </button>
+                  </div>
+                ) : null}
+
                 {/* Drawing opens the SAME editor the points grid uses
                     (components/PhotoAnnotator). This panel used to be a second,
                     smaller canvas with its own tools, which drifted from it:
@@ -1879,7 +1900,12 @@ export default function RouteMapPage() {
       })()}
 
       {edit && !isShare && (
-        <div style={styles.modalOverlay} onClick={() => (editBusy ? null : setEdit(null))}>
+        // Above the lightbox (which sits at the maximum z-index), so Edit
+        // opened from the photo view is not hidden behind it.
+        <div
+          style={{ ...styles.modalOverlay, zIndex: 2147483647 }}
+          onClick={() => (editBusy ? null : setEdit(null))}
+        >
           <div
             style={{ ...styles.modalCard, maxWidth: 520 }}
             onClick={(e) => e.stopPropagation()}

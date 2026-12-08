@@ -66,6 +66,25 @@ export async function PUT(request: Request, context: Ctx) {
       body.summary_risk = v === "low" || v === "medium" || v === "high" ? v : null;
     }
 
+    // Self-healing pinned column. A pin marks a point for the Summary
+    // report, and it used to live in the browser's localStorage — so one
+    // surveyor's pins were invisible to everyone else, and vanished when
+    // they cleared their browser. It belongs on the report.
+    if (Object.prototype.hasOwnProperty.call(body, "pinned")) {
+      if (!cols.has("pinned")) {
+        try {
+          await pool.query(
+            "ALTER TABLE reports ADD COLUMN pinned TINYINT(1) NOT NULL DEFAULT 0"
+          );
+          cols.add("pinned");
+          console.log("[api/reports/:id] added reports.pinned column");
+        } catch (e) {
+          console.error("[api/reports/:id] pinned ALTER failed:", e);
+        }
+      }
+      body.pinned = body.pinned ? 1 : 0;
+    }
+
     // Self-healing location column. The points grid lets the user correct
     // the place name the report prints in its LOCATION cell; on a schema
     // that never had the column, add it rather than silently dropping the
@@ -107,6 +126,7 @@ export async function PUT(request: Request, context: Ctx) {
       // cleared alongside so an old cached name cannot come back.
       "location",
       "resolved_location",
+      "pinned",
     ];
     const updates = allowed.filter((k) => cols.has(k) && Object.prototype.hasOwnProperty.call(body, k));
     if (!updates.length) {

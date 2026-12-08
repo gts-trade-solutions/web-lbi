@@ -511,6 +511,28 @@ export class RouteMap {
     this.raw.panBy([x, y], { duration: 300 });
   }
 
+  /**
+   * Move to a point in ONE camera animation.
+   *
+   * Opening a report used to be panTo() then setZoom() then panBy(). On
+   * Google those settled; on MapLibre they are three animations that fight
+   * each other — setZoom interrupts the pan, and panBy is relative to
+   * wherever the camera happens to be mid-flight — so the view ended up
+   * somewhere other than the point that was clicked.
+   *
+   * `offsetY` keeps the old intent: the point sits that many pixels BELOW
+   * the centre, leaving room above it for the popup.
+   */
+  focusOn(p: LatLng, minZoom: number, offsetY = 0): void {
+    const zoom = Math.max(this.raw.getZoom() || 0, minZoom);
+    this.raw.easeTo({
+      center: [p.lng, p.lat],
+      zoom,
+      offset: [0, offsetY],
+      duration: 500,
+    });
+  }
+
   fitBounds(b: Bounds, paddingPx = 60): void {
     if (b.isEmpty()) return;
     this.raw.fitBounds(b.toArray(), { padding: paddingPx, duration: 0, maxZoom: 17 });

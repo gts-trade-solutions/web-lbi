@@ -23,6 +23,7 @@ import {
   STANDARD_OBJECTIVE_DEFAULT,
   STANDARD_HINDRANCE_ROWS,
   STANDARD_HINDRANCE_CONSIDERATIONS,
+  buildStandardRouteSummaryHtml,
 } from "../../../lib/standardReportText";
 import PizZip from "pizzip";
 
@@ -72,6 +73,8 @@ type ReportRow = {
   address?: string | null;
   resolved_location?: string | null;
   location_name?: string | null;
+  /** Marked for the Summary report. Shared — everyone sees the same pins. */
+  pinned?: number | boolean | null;
 };
 
 type WatermarkOpts = { enabled: boolean; text: string };
@@ -753,12 +756,42 @@ const MIN_GAP = 1;
 // lib/reenaTemplateExport.ts) - a font-size or colour button would look like
 // it worked in the box and then vanish from the document.
 const CONCLUSION_TOOLS: Array<
-  { sep: true } | { cmd: string; label: string; title: string; style?: "b" | "i" | "u" | "s" }
+  | { sep: true }
+  | {
+      cmd: string;
+      label: string;
+      title: string;
+      style?: "b" | "i" | "u" | "s" | "hi";
+      /** Argument for execCommand, e.g. the highlight colour. */
+      value?: string;
+      /**
+       * Run this one with styleWithCSS ON. hiliteColor only works that way
+       * in Chrome; everything else wants it OFF so the browser writes real
+       * <b>/<i>/<u> tags rather than styled spans.
+       */
+      css?: boolean;
+    }
 > = [
   { cmd: "bold", label: "B", title: "Bold (Ctrl+B)", style: "b" },
   { cmd: "italic", label: "I", title: "Italic (Ctrl+I)", style: "i" },
   { cmd: "underline", label: "U", title: "Underline (Ctrl+U)", style: "u" },
   { cmd: "strikeThrough", label: "S", title: "Strikethrough", style: "s" },
+  { sep: true },
+  {
+    cmd: "hiliteColor",
+    value: "#FFFF00",
+    css: true,
+    label: "\u270E",
+    title: "Highlight the selected text (yellow)",
+    style: "hi",
+  },
+  {
+    cmd: "hiliteColor",
+    value: "transparent",
+    css: true,
+    label: "\u270E\u00D7",
+    title: "Remove the highlight",
+  },
   { sep: true },
   { cmd: "insertUnorderedList", label: "• List", title: "Bulleted list" },
   { cmd: "insertOrderedList", label: "1. List", title: "Numbered list" },
@@ -1922,57 +1955,108 @@ export default function ProjectReportsPage() {
   const [dragOverRow, setDragOverRow] = useState<number | null>(null);
   const [savingOrder, setSavingOrder] = useState(false);
 
-  // Pinned points — a per-project highlight the user toggles to keep track of
-  // points. Stored in localStorage so it survives a refresh (no DB change).
+  // Pinned points — the points the Summary report is built from.
+  //
+  // These used to live in this browser's localStorage, which meant one
+  // surveyor's pins were invisible to everyone else and disappeared when
+  // they cleared their browser. They are a property of the POINT, so they
+  // live on the report row and everyone sees the same ones.
   const [pinnedIds, setPinnedIds] = useState<Record<string, boolean>>({});
   const pinStorageKey = useMemo(
     () => (projectId ? `lbi_pinned_points_${projectId}` : ""),
     [projectId]
   );
-  // Load this project's pins. Moving between projects does NOT remount this
-  // page (same route, same component), so the state survives the change of
-  // project — which means this has to write on EVERY key change, including
-  // when there is nothing stored. It used to set the map only when storage
-  // held an array, so opening a project with no pins (a new one, most of
-  // all) left the PREVIOUS project's pins sitting in state, and the next pin
-  // click saved them into the new project's key.
+
+  // Mirror whatever the server says, every time the list reloads.
   useEffect(() => {
-    if (!pinStorageKey || typeof window === "undefined") {
-      setPinnedIds({});
-      return;
-    }
-    let map: Record<string, boolean> = {};
-    try {
-      const raw = localStorage.getItem(pinStorageKey);
-      const arr = raw ? (JSON.parse(raw) as unknown) : null;
-      if (Array.isArray(arr)) {
-        for (const id of arr) map[String(id)] = true;
-      }
-    } catch {
-      /* bad/missing storage — start this project with no pins */
-      map = {};
+    const map: Record<string, boolean> = {};
+    for (const r of reports) {
+      if (r.pinned === 1 || r.pinned === true) map[String(r.id)] = true;
     }
     setPinnedIds(map);
-  }, [pinStorageKey]);
-  const togglePinned = (id: string) => {
-    setPinnedIds((prev) => {
-      const next = { ...prev };
-      if (next[id]) delete next[id];
-      else next[id] = true;
-      if (pinStorageKey && typeof window !== "undefined") {
-        try {
-          // Keep only ids that belong to THIS project. Clears out anything
-          // an earlier version of this page leaked in from another project,
-          // and drops pins on points that have since been deleted.
-          const mine = new Set(reports.map((r) => String(r.id)));
-          const keep = Object.keys(next).filter((k) => next[k] && mine.has(k));
-          localStorage.setItem(pinStorageKey, JSON.stringify(keep));
-        } catch {
-          /* ignore */
-        }
+  }, [reports]);
+
+  // One-time lift of this browser's old pins into the project, so nobody
+  // loses the set they had already marked up. Only runs when the project
+  // has no shared pins yet, so it can never resurrect pins somebody has
+  // deliberately cleared.
+  const pinsMigratedRef = useRef<string>("");
+  useEffect(() => {
+    if (!projectId || !reports.length || typeof window === "undefined") return;
+    if (pinsMigratedRef.current === projectId) return;
+    pinsMigratedRef.current = projectId;
+    if (reports.some((r) => r.pinned === 1 || r.pinned === true)) return;
+    let old: string[] = [];
+    try {
+      const raw = localStorage.getItem(pinStorageKey) || "[]";
+      const arr = JSON.parse(raw);
+      if (Array.isArray(arr)) old = arr.map((x: unknown) => String(x));
+    } catch {
+      return;
+    }
+    const mine = new Set(reports.map((r) => String(r.id)));
+    const toPin = old.filter((id) => mine.has(id));
+    if (!toPin.length) return;
+    (async () => {
+      try {
+        await Promise.all(
+          toPin.map((id) =>
+            apiRequestJson(`/api/reports/${encodeURIComponent(id)}`, {
+              method: "PUT",
+              body: JSON.stringify({ pinned: 1 }),
+            })
+          )
+        );
+        localStorage.removeItem(pinStorageKey);
+        setPinnedIds(Object.fromEntries(toPin.map((id) => [id, true])));
+        setReports((prev) =>
+          prev.map((r) => (toPin.includes(String(r.id)) ? { ...r, pinned: 1 } : r))
+        );
+        toast(`Moved ${toPin.length} pin(s) to the project — everyone can see them now.`);
+      } catch {
+        /* non-fatal: the old pins stay in this browser until next time */
       }
-      return next;
+    })();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [projectId, reports]);
+
+  const [pinBusy, setPinBusy] = useState<Record<string, boolean>>({});
+  const togglePinned = async (id: string) => {
+    if (pinBusy[id]) return;
+    const next = !pinnedIds[id];
+    // Optimistic: the pin is a highlight, and waiting on a round trip to
+    // show it makes the grid feel broken.
+    setPinnedIds((prev) => {
+      const copy = { ...prev };
+      if (next) copy[id] = true;
+      else delete copy[id];
+      return copy;
     });
+    setPinBusy((p) => ({ ...p, [id]: true }));
+    try {
+      await apiRequestJson(`/api/reports/${encodeURIComponent(id)}`, {
+        method: "PUT",
+        body: JSON.stringify({ pinned: next ? 1 : 0 }),
+      });
+      setReports((prev) =>
+        prev.map((r) => (String(r.id) === id ? { ...r, pinned: next ? 1 : 0 } : r))
+      );
+    } catch (e: any) {
+      // Put it back — the server is the truth.
+      setPinnedIds((prev) => {
+        const copy = { ...prev };
+        if (next) delete copy[id];
+        else copy[id] = true;
+        return copy;
+      });
+      toast(e?.message || "Could not save the pin");
+    } finally {
+      setPinBusy((p) => {
+        const copy = { ...p };
+        delete copy[id];
+        return copy;
+      });
+    }
   };
 
   // Export a Summary report from the PINNED points only (reuses the Word
@@ -8004,6 +8088,47 @@ function RouteSetupModal({
   // Distinguishes "the user removed the chart" from "the form has no chart
   // in it yet". Only the first may blank a chart that is already saved.
   const [soFlowChartCleared, setSoFlowChartCleared] = useState(false);
+  // The Route Summary section as free text. The four fields above still
+  // feed the automatic version (and the Conclusion's From/To); this is what
+  // the report actually prints once the user has touched it.
+  const [soBodyHtml, setSoBodyHtml] = useState("");
+  const [soBodyTouched, setSoBodyTouched] = useState(false);
+  const soBodyRef = useRef<HTMLDivElement | null>(null);
+
+  // Same toolbar mechanism as the Conclusion box — see runConclusionCmd for
+  // why the command must not write back to React state mid-edit.
+  const runSoBodyCmd = (cmd: string, value?: string, useCss?: boolean) => {
+    const el = soBodyRef.current;
+    if (!el) return;
+    el.focus();
+    try {
+      document.execCommand("styleWithCSS", false, useCss ? "true" : "false");
+    } catch {
+      /* tags are the default anyway */
+    }
+    try {
+      document.execCommand(cmd, false, value);
+    } catch {
+      /* a refused command is a no-op */
+    }
+    if (useCss) {
+      try {
+        document.execCommand("styleWithCSS", false, "false");
+      } catch {
+        /* ignore */
+      }
+    }
+    if (!soBodyTouched) setSoBodyTouched(true);
+  };
+
+  // The automatic wording for the current four values.
+  const autoRouteSummaryHtml = () =>
+    buildStandardRouteSummaryHtml({
+      from: soFrom,
+      to: soTo,
+      distance: soDistance,
+      keyLocations: soKeyLocations,
+    });
 
   // ----- #5 Hindrance Solutions (editable table + considerations) -----
   const [hindranceRows, setHindranceRows] = useState<{ hindrance: string; solution: string }[]>(
@@ -8068,25 +8193,104 @@ function RouteSetupModal({
   // caret; we read its innerHTML from this ref when saving.
   const conclusionRef = useRef<HTMLDivElement | null>(null);
 
+  // Pictures in the Conclusion — entirely optional. The bucket is private,
+  // so the editor needs a SIGNED url to display one while the export needs
+  // the object key to fetch it again later; data-key carries the key so the
+  // signature can be refreshed every time the wizard reopens.
+  const conclusionImgInputRef = useRef<HTMLInputElement | null>(null);
+  const [conclusionImgBusy, setConclusionImgBusy] = useState(false);
+
+  const signStoredImages = async (html: string): Promise<string> => {
+    if (!html || html.indexOf("data-key=") === -1) return html;
+    const keys: string[] = [];
+    const re = /data-key="([^"]+)"/g;
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(html)) !== null) if (!keys.includes(m[1])) keys.push(m[1]);
+    let out = html;
+    for (const key of keys) {
+      try {
+        const d = await apiRequestJson("/api/storage/signed-url", {
+          method: "POST",
+          body: JSON.stringify({ path: key, expiresIn: 3600 }),
+        });
+        const fresh = String(d?.url || "");
+        if (!fresh) continue;
+        // Replace the src of every img carrying this key.
+        out = out.replace(
+          new RegExp('<img([^>]*?)data-key="' + key.replace(/[.*+?^${}()|[\]\\]/g, "\\  // Apply a toolbar command to the current selection in the Conclusion box.") + '"([^>]*?)>', "gi"),
+          (tag) =>
+            tag.replace(/\bsrc\s*=\s*"[^"]*"/i, `src="${fresh}"`)
+        );
+      } catch {
+        /* leave this one as it is; the export can still fetch it */
+      }
+    }
+    return out;
+  };
+
+  const addConclusionImage = async (file: File | null) => {
+    if (!file || conclusionImgBusy) return;
+    try {
+      setConclusionImgBusy(true);
+      const ext = file.name.split(".").pop() || "png";
+      const up = await uploadToBucket(
+        "conclusion",
+        `projects/${projectId}/${Date.now()}_conclusion.${ext}`,
+        file
+      );
+      const display = up.signedUrl || up.publicUrl;
+      if (!display) throw new Error("The upload returned no address.");
+      const el = conclusionRef.current;
+      if (el) {
+        el.focus();
+        const img =
+          `<img src="${display}" data-key="${up.path}" ` +
+          `style="max-width:100%;height:auto;display:block;margin:8px 0" alt="" />`;
+        try {
+          document.execCommand("insertHTML", false, img);
+        } catch {
+          el.insertAdjacentHTML("beforeend", img);
+        }
+        setConclusionHtml(el.innerHTML);
+      }
+      if (!conclusionTouched) setConclusionTouched(true);
+    } catch (e: any) {
+      toast(e?.message || "Could not add the image");
+    } finally {
+      setConclusionImgBusy(false);
+      if (conclusionImgInputRef.current) conclusionImgInputRef.current.value = "";
+    }
+  };
+
   // Apply a toolbar command to the current selection in the Conclusion box.
   // document.execCommand is the only API a plain contentEditable has for
   // this; it is deprecated but every browser still implements it, and it is
   // what a lightweight in-page editor uses.
-  const runConclusionCmd = (cmd: string) => {
+  const runConclusionCmd = (cmd: string, value?: string, useCss?: boolean) => {
     const el = conclusionRef.current;
     if (!el) return;
     el.focus();
     try {
-      // false = emit <b>/<i>/<u> TAGS rather than <span style>. The export
-      // reads tags; a styled span would be stripped and the formatting lost.
-      document.execCommand("styleWithCSS", false, "false");
+      // Normally false, so the browser emits <b>/<i>/<u> TAGS rather than
+      // <span style>. Highlighting is the exception: hiliteColor only
+      // works with CSS styling on, and the export reads the background
+      // colour off the span it produces.
+      document.execCommand("styleWithCSS", false, useCss ? "true" : "false");
     } catch {
       /* not supported - the tags are the default anyway */
     }
     try {
-      document.execCommand(cmd, false);
+      document.execCommand(cmd, false, value);
     } catch {
       /* a command the browser refuses is a no-op, never a crash */
+    }
+    if (useCss) {
+      try {
+        // Leave the editor back on tag mode for the next command.
+        document.execCommand("styleWithCSS", false, "false");
+      } catch {
+        /* ignore */
+      }
     }
     // Deliberately NOT setConclusionHtml here: the box renders from that
     // state via dangerouslySetInnerHTML, so writing it back mid-edit would
@@ -8311,6 +8515,13 @@ function RouteSetupModal({
             setSoDistance(String(obs.distance || ""));
             setSoKeyLocations(String(obs.keyLocations || ""));
             setSoFlowChartUrl(String(obs.flowChartUrl || ""));
+            const savedBody = String(obs.bodyHtml || "").trim();
+            if (savedBody) {
+              // Saved wording is the user's own — keep it verbatim and do
+              // not let the four fields regenerate over it.
+              setSoBodyHtml(savedBody);
+              setSoBodyTouched(true);
+            }
           }
           if (hin) {
             if (Array.isArray(hin.rows) && hin.rows.length) {
@@ -8357,6 +8568,18 @@ function RouteSetupModal({
             // don't let From→To regenerate over it.
             setConclusionHtml(savedConclusion);
             setConclusionTouched(true);
+            // Any pictures in it were saved with a signed url that has since
+            // expired; re-sign them from the stored key so they still show.
+            signStoredImages(savedConclusion)
+              .then((fresh) => {
+                if (fresh !== savedConclusion) {
+                  setConclusionHtml(fresh);
+                  if (conclusionRef.current) conclusionRef.current.innerHTML = fresh;
+                }
+              })
+              .catch(() => {
+                /* the stale urls stay; the export fetches by key anyway */
+              });
           }
         }
 
@@ -8409,6 +8632,9 @@ function RouteSetupModal({
     return {
       path: String(data?.key || data?.path || path),
       publicUrl: String(data?.url || ""),
+      // The bucket is private: anything shown in the browser right away
+      // needs the signed one.
+      signedUrl: String(data?.signedUrl || ""),
     };
   }
 
@@ -8503,6 +8729,12 @@ function RouteSetupModal({
             distance: soDistance.trim(),
             keyLocations: soKeyLocations.trim(),
             flowChartUrl: flowChartUrl || "",
+            // Only once the user has actually edited it. Untouched means
+            // the report keeps generating the section from the fields, so
+            // changing From/To later still updates what it prints.
+            bodyHtml: soBodyTouched
+              ? String(soBodyRef.current?.innerHTML ?? soBodyHtml ?? "").trim()
+              : "",
           }),
           putSection("hindrance", {
             rows: hindranceRows
@@ -8980,8 +9212,9 @@ function RouteSetupModal({
           <div style={{ display: "grid", gap: 12 }}>
             <div style={styles.routeLabel}>Route Summary</div>
             <div style={styles.modalNote}>
-              Fills the report&apos;s <b>A. Surveyed Route</b> and <b>B. Key Locations</b> section. Leave a
-              field blank to use the automatic value from the points.
+              These four values build the report&apos;s <b>Route Summary</b> section. Leave a field
+              blank to use the automatic value from the points. You can then edit the finished
+              wording in the box at the bottom.
             </div>
             <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
               <label style={wzFieldLabel}>
@@ -9058,6 +9291,125 @@ function RouteSetupModal({
                 </div>
               )}
             </div>
+
+            {/* The section as it will actually print. Pre-filled from the
+                four fields above; once edited, the edit is what the report
+                uses and the fields only feed the Conclusion. */}
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10, flexWrap: "wrap", marginTop: 4 }}>
+              <div style={styles.routeLabel}>Route Summary text (editable)</div>
+              <button
+                type="button"
+                onClick={() => {
+                  const fresh = autoRouteSummaryHtml();
+                  setSoBodyHtml(fresh);
+                  setSoBodyTouched(false);
+                  if (soBodyRef.current) soBodyRef.current.innerHTML = fresh;
+                }}
+                style={{
+                  padding: "7px 12px",
+                  borderRadius: 10,
+                  border: "1px solid #E5E7EB",
+                  background: "#fff",
+                  color: "#475467",
+                  fontWeight: 800,
+                  fontSize: 12,
+                  cursor: "pointer",
+                }}
+                title="Rebuild the wording from the four fields above, dropping any edits"
+              >
+                ↺ Reset to automatic
+              </button>
+            </div>
+            <div style={styles.modalNote}>
+              <b>Edit it like a Word document</b> — select text and use the buttons for bold,
+              italic, underline, lists and alignment. Everything here comes out the same way in
+              the Word and PDF report, under the <b>OBSERVATIONS</b> heading.
+            </div>
+
+            {/* Same toolbar as the Conclusion: only formatting the export renders. */}
+            <div
+              style={{
+                display: "flex",
+                flexWrap: "wrap",
+                gap: 4,
+                alignItems: "center",
+                border: "1px solid #D0D5DD",
+                borderBottom: "none",
+                borderRadius: "16px 16px 0 0",
+                background: "#F9FAFB",
+                padding: "7px 10px",
+                marginBottom: -8,
+              }}
+            >
+              {CONCLUSION_TOOLS.map((t, i) =>
+                "sep" in t ? (
+                  <span
+                    key={`rssep${i}`}
+                    style={{ width: 1, alignSelf: "stretch", background: "#E5E7EB", margin: "0 5px" }}
+                  />
+                ) : (
+                  <button
+                    key={`rs-${t.cmd}-${t.value || ""}`}
+                    type="button"
+                    title={t.title}
+                    aria-label={t.title}
+                    onMouseDown={(e) => {
+                      e.preventDefault();
+                      runSoBodyCmd(t.cmd, t.value, t.css);
+                    }}
+                    style={{
+                      minWidth: 32,
+                      padding: "4px 8px",
+                      borderRadius: 8,
+                      border: "1px solid #E5E7EB",
+                      // The highlighter button wears its own colour.
+                      background: t.style === "hi" ? "#FEF08A" : "#fff",
+                      color: "#344054",
+                      fontSize: 13,
+                      fontWeight: t.style === "b" ? 900 : 700,
+                      fontStyle: t.style === "i" ? "italic" : "normal",
+                      textDecoration:
+                        t.style === "u"
+                          ? "underline"
+                          : t.style === "s"
+                            ? "line-through"
+                            : "none",
+                      cursor: "pointer",
+                      lineHeight: 1.4,
+                    }}
+                  >
+                    {t.label}
+                  </button>
+                )
+              )}
+            </div>
+            <div
+              ref={soBodyRef}
+              contentEditable
+              suppressContentEditableWarning
+              onInput={() => {
+                if (!soBodyTouched) setSoBodyTouched(true);
+              }}
+              onBlur={(e) => {
+                // Capture into state so the text survives leaving this step
+                // (the box unmounts) and is there when saving from Review.
+                setSoBodyHtml((e.currentTarget as HTMLDivElement).innerHTML);
+              }}
+              style={{
+                border: "1px solid #D0D5DD",
+                borderRadius: "0 0 16px 16px",
+                background: "#fff",
+                padding: 16,
+                maxHeight: 300,
+                minHeight: 150,
+                overflow: "auto",
+                fontSize: 13,
+                lineHeight: 1.5,
+                color: "#1F2937",
+                outline: "none",
+              }}
+              dangerouslySetInnerHTML={{ __html: soBodyHtml || autoRouteSummaryHtml() }}
+            />
           </div>
         )}
 
@@ -9306,7 +9658,7 @@ function RouteSetupModal({
                   />
                 ) : (
                   <button
-                    key={t.cmd}
+                    key={`${t.cmd}-${t.value || ""}`}
                     type="button"
                     title={t.title}
                     aria-label={t.title}
@@ -9315,14 +9667,15 @@ function RouteSetupModal({
                     // text selection the command is supposed to act on.
                     onMouseDown={(e) => {
                       e.preventDefault();
-                      runConclusionCmd(t.cmd);
+                      runConclusionCmd(t.cmd, t.value, t.css);
                     }}
                     style={{
                       minWidth: 32,
                       padding: "4px 8px",
                       borderRadius: 8,
                       border: "1px solid #E5E7EB",
-                      background: "#fff",
+                      // The highlighter button wears its own colour.
+                      background: t.style === "hi" ? "#FEF08A" : "#fff",
                       color: "#344054",
                       fontSize: 13,
                       fontWeight: t.style === "b" ? 900 : 700,
@@ -9341,7 +9694,36 @@ function RouteSetupModal({
                   </button>
                 )
               )}
+              <span
+                style={{ width: 1, alignSelf: "stretch", background: "#E5E7EB", margin: "0 5px" }}
+              />
+              <button
+                type="button"
+                onClick={() => conclusionImgInputRef.current?.click()}
+                disabled={conclusionImgBusy}
+                title="Put a picture in the conclusion (optional)"
+                style={{
+                  padding: "4px 10px",
+                  borderRadius: 8,
+                  border: "1px solid #E5E7EB",
+                  background: "#fff",
+                  color: "#344054",
+                  fontSize: 13,
+                  fontWeight: 700,
+                  cursor: conclusionImgBusy ? "wait" : "pointer",
+                  lineHeight: 1.4,
+                }}
+              >
+                {conclusionImgBusy ? "Uploading…" : "🖼 Image"}
+              </button>
             </div>
+            <input
+              ref={conclusionImgInputRef}
+              type="file"
+              accept="image/png,image/jpeg,image/gif,image/bmp,image/webp"
+              style={{ display: "none" }}
+              onChange={(e) => addConclusionImage(e.target.files?.[0] || null)}
+            />
             <div
               ref={conclusionRef}
               contentEditable

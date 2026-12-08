@@ -91,3 +91,50 @@ export function buildStandardConclusionHtml(from: string, to: string): string {
     `<p><strong>Issued By</strong><br />For and on behalf of:<br />RACE LBI – Route Logistics &amp; Engineering Division<br />Website: www.raceinnovations.in</p>`,
   ].join("");
 }
+
+/**
+ * Build the standard "Route Summary" body for the report's OBSERVATIONS page.
+ *
+ * This used to exist only inside the exporter, as fixed paragraphs the user
+ * could fill four slots in. It lives here now because the setup wizard
+ * pre-fills an editable box with it: the client wanted to reword the section,
+ * not just supply values for it. The same text therefore has to be available
+ * to the browser (to seed the editor) and to the export (as the fallback when
+ * nothing has been edited).
+ *
+ * Returns the same simple HTML the Conclusion uses — <p>, <strong> — so the
+ * one HTML-to-Word converter handles both.
+ */
+export function buildStandardRouteSummaryHtml(args: {
+  from: string;
+  to: string;
+  distance: string;
+  keyLocations: string;
+}): string {
+  const esc = (s: string) =>
+    String(s || "")
+      .trim()
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;");
+
+  const from = esc(args.from);
+  const to = esc(args.to);
+  const distance = esc(args.distance);
+  const keyLocations = esc(args.keyLocations);
+
+  const surveyed = from
+    ? to
+      ? `From ${from} to ${to}`
+      : `From ${from}`
+    : "-";
+
+  return [
+    `<p><strong>Route Summary</strong></p>`,
+    `<p><strong>A. Surveyed Route:</strong></p>`,
+    `<p>${surveyed}</p>`,
+    `<p>Distance: ${distance || "-"}</p>`,
+    `<p><strong>B. Key Locations:</strong></p>`,
+    `<p>${keyLocations || "-"}</p>`,
+  ].join("");
+}
