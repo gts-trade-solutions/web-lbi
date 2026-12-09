@@ -8078,6 +8078,11 @@ function RouteSetupModal({
   // ----- #6 Stage Summary image (optional, replaces the auto table) -----
   const [stageImageFile, setStageImageFile] = useState<File | null>(null);
   const [stageImageUrl, setStageImageUrl] = useState("");
+  // Pressing "Remove image" is the ONLY thing that deletes a saved image.
+  // Without this flag, reopening the wizard and pressing Save wiped it: the
+  // form had no URL yet (the section GET had not answered) and wrote null
+  // over the stored one, so the picture vanished from the report.
+  const [stageImageCleared, setStageImageCleared] = useState(false);
 
   // Shared field styles + row handlers for the new wizard steps.
   const wzInput = {
@@ -8475,6 +8480,9 @@ function RouteSetupModal({
           }
           if (stg && stg.imageUrl) {
             setStageImageUrl(String(stg.imageUrl || ""));
+            // Reopening the wizard forgets an earlier Remove that was
+            // never saved, so cancelling really does cancel.
+            setStageImageCleared(false);
           }
         } catch {
           /* non-fatal: keep defaults */
@@ -8582,6 +8590,7 @@ function RouteSetupModal({
     // saves; this is reported at the end instead of closing as though it had
     // worked.
     let flowChartWarning = "";
+    let stageImageWarning = "";
 
     try {
       // ---- Persist the editable report sections FIRST ----
@@ -8645,8 +8654,34 @@ function RouteSetupModal({
               stageImageFile
             );
             stageImgUrl = up.publicUrl;
+            if (!stageImgUrl) {
+              stageImageWarning =
+                "The Stage Summary image uploaded but no address came back, so the report cannot show it. Everything else was saved.";
+            }
           } catch (upErr) {
-            console.warn("[setup] stage-image upload failed (non-fatal):", upErr);
+            console.warn("[setup] stage-image upload failed:", upErr);
+            stageImageWarning =
+              "The Stage Summary image could not be uploaded, so it will NOT appear in the report. Everything else was saved - try a smaller image (under 8 MB) and press Save again.";
+          }
+        } else if (!stageImgUrl && !stageImageCleared) {
+          // Same trap the flow chart had: nothing new was chosen and the
+          // form holds no address, usually because this modal was reopened
+          // and the section GET had not answered yet. Writing null here
+          // would quietly delete an image uploaded earlier.
+          try {
+            const r = await fetch(
+              `/api/projects/${encodeURIComponent(projectId)}/report-sections/stage-image`,
+              {
+                method: "GET",
+                credentials: "include",
+                headers: secToken ? { Authorization: `Bearer ${secToken}` } : undefined,
+              }
+            );
+            const j = await r.json().catch(() => ({} as any));
+            const prior = String(j?.data?.imageUrl || "");
+            if (prior) stageImgUrl = prior;
+          } catch {
+            /* non-fatal: leave it blank */
           }
         }
         const putSection = (key: string, data: any) =>
@@ -8820,10 +8855,10 @@ function RouteSetupModal({
         throw new Error(saveData?.error || "Failed to save GA drawing");
       }
 
-      if (flowChartWarning) {
-        // Everything is saved - say plainly why the chart will be missing
+      if (flowChartWarning || stageImageWarning) {
+        // Everything is saved - say plainly why a picture will be missing
         // rather than closing the wizard as if nothing had gone wrong.
-        setErr(flowChartWarning);
+        setErr([flowChartWarning, stageImageWarning].filter(Boolean).join(" "));
         return;
       }
       onSaved();
@@ -9496,7 +9531,10 @@ function RouteSetupModal({
               <input
                 type="file"
                 accept="image/*"
-                onChange={(e) => setStageImageFile(e.target.files?.[0] || null)}
+                onChange={(e) => {
+                  setStageImageFile(e.target.files?.[0] || null);
+                  setStageImageCleared(false);
+                }}
                 style={{ fontWeight: 600 }}
               />
             </div>
@@ -9512,6 +9550,7 @@ function RouteSetupModal({
                   onClick={() => {
                     setStageImageFile(null);
                     setStageImageUrl("");
+                    setStageImageCleared(true);
                   }}
                   style={{
                     alignSelf: "start",

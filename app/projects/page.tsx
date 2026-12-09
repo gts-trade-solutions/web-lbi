@@ -1221,8 +1221,8 @@ export default function ProjectsPage() {
   const imagesInputRef = useRef<HTMLInputElement | null>(null);
   const importDocxRef = useRef<HTMLInputElement | null>(null);
   const [importingDocx, setImportingDocx] = useState(false);
-  // Old-report import must ask for the report's actual date/time — it drives the
-  // "Dated" footer and the survey date, which would otherwise be the import time.
+  // Old-report import must ask for the report's actual date/time — it is the
+  // survey date on every point, which would otherwise be the import time.
   const [pendingImportFile, setPendingImportFile] = useState<File | null>(null);
   const [importDate, setImportDate] = useState<string>("");
   const pad2 = (n: number) => String(n).padStart(2, "0");
@@ -3450,9 +3450,9 @@ export default function ProjectsPage() {
               Date of this report
             </div>
             <div style={{ fontSize: 13, color: "#667085", marginBottom: 12 }}>
-              Enter the date the survey was actually done. This sets the
-              report&apos;s &quot;Dated&quot; footer and survey date (otherwise it
-              would use today&apos;s import date). File:{" "}
+              Enter the date the survey was actually done. This sets the survey
+              date on every point (otherwise they would carry today&apos;s
+              import date). File:{" "}
               <b>{pendingImportFile.name}</b>
             </div>
             <div style={styles.formRow}>

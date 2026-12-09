@@ -102,8 +102,8 @@ export async function POST(request: Request) {
     const isPdf = /\.pdf$/i.test(file.name);
 
     // Report date/time entered at import: the date the SURVEY was done.
-    // Written to created_at on the POINTS only, so the exported "Dated"
-    // footer and survey date show the real survey date rather than today.
+    // Written to created_at on the POINTS only, so each point carries the
+    // real survey date rather than the day the file was imported.
     // Deliberately NOT applied to the project row - see the insert below.
     // Defaults the time to 09:00 if none given.
     const reportDateRaw = String(form.get("reportDate") || "").trim();
@@ -190,11 +190,11 @@ export async function POST(request: Request) {
         last_modified_by: authUser.id,
         user_id: authUser.id,
         // NOT ...createdAtField. The date typed at import is the date the
-        // SURVEY was done, and it belongs on the points — it is what the
-        // report prints in its "Dated" footer. Putting it on the project too
-        // overwrote the project’s own created_at, so the projects list and the
-        // Finished page showed the old survey date instead of the day the
-        // report was actually imported, and the import date was lost for good.
+        // SURVEY was done, and it belongs on the points. Putting it on the
+        // project too overwrote the project’s own created_at, so the projects
+        // list and the Finished page showed the old survey date instead of the
+        // day the report was actually imported, and the import date was lost
+        // for good.
       },
       projectCols
     );

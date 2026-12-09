@@ -1017,9 +1017,18 @@ async function optimizeDocxImage(
  * Returns null when the bytes are not a format Word can display, so the caller
  * can say so in the log instead of shipping an image Word will drop.
  */
-async function prepareFlowChartImage(
+/**
+ * Bytes that Word will actually draw: re-encoded to PNG, flattened onto
+ * white, and capped in size - with the real extension and content type.
+ *
+ * Used by every picture the report embeds from an upload. Writing JPEG
+ * bytes into a file named .png is what made the flow chart, and then the
+ * Stage Summary image, come out blank: Word trusts the extension.
+ */
+async function prepareReportImage(
   input: Buffer,
-  serverContentType: string
+  serverContentType: string,
+  label = "flow chart"
 ): Promise<{ buffer: Buffer; ext: string; contentType: string; width: number; height: number } | null> {
   const FC_MAX_PX = 2600; // ~215 DPI at the ~12in the chart is drawn
   const sharp = getSharp();
@@ -1046,7 +1055,7 @@ async function prepareFlowChartImage(
         height: out.info.height || 0,
       };
     } catch (err) {
-      console.warn("[flow chart] re-encode failed - falling back to the original bytes:", err);
+      console.warn(`[${label}] re-encode failed - falling back to the original bytes:`, err);
     }
   }
 
@@ -1063,7 +1072,7 @@ async function prepareFlowChartImage(
   };
   const ext = EXT_BY_MIME[sniffed];
   if (!ext) {
-    console.warn("[flow chart] not a format Word can display:", sniffed || "unknown");
+    console.warn(`[${label}] not a format Word can display:`, sniffed || "unknown");
     return null;
   }
   let width = 0;
@@ -1749,52 +1758,199 @@ function conclusionInlineRunsToOoxml(
  * reference report: the Conclusion page is 16pt, the Route Summary on the
  * OBSERVATIONS page is 18pt.
  */
-function conclusionHtmlToOoxml(
-  html: string,
-  sizeHalfPoints = 32,
+/**
+ * The index of the `</tag>` that closes the tag opened just before `from`,
+ * counting nested opens of the same tag so a `<div>` inside a `<div>` does
+ * not end the outer one early. Word pastes nest heavily.
+ */
+function conclusionFindClose(
+  src: string,
+  tag: string,
+  from: number
+): { start: number; end: number } {
+  const re = new RegExp("<" + tag + "\\b[^>]*>|<\\/" + tag + "\\s*>", "gi");
+  re.lastIndex = from;
+  let depth = 1;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(src)) !== null) {
+    if (m[0].charAt(1) === "/") {
+      depth -= 1;
+      if (depth === 0) return { start: m.index, end: re.lastIndex };
+    } else if (!/\/>\s*$/.test(m[0])) {
+      depth += 1;
+    }
+  }
+  return { start: src.length, end: src.length };
+}
+
+/** Alignment set from the toolbar, or carried in by a pasted document. */
+function conclusionAlignOf(attrs: string): string {
+  const m =
+    String(attrs || "").match(/text-align\s*:\s*(left|center|right|justify)/i) ||
+    String(attrs || "").match(/\balign\s*=\s*["']?(left|center|right|justify)/i);
+  if (!m) return "";
+  const a = m[1].toLowerCase();
+  return a === "justify" ? "both" : a;
+}
+
+/**
+ * An HTML table - almost always pasted in from Word - as a real Word table.
+ *
+ * It used to be dropped on the floor: the block scanner only knew <p>, <div>,
+ * <ul> and <ol>, so a table full of figures (cargo length, width, payload)
+ * simply never reached the report.
+ *
+ * Borders are drawn only when the pasted markup asks for them, so a table
+ * that looks borderless in the editor stays borderless in Word.
+ */
+function conclusionTableToOoxml(
+  openTag: string,
+  inner: string,
+  BODY: number,
   images?: ConclusionImages
 ): string {
-  // 16pt (sz 32) by default — the reference report's Conclusion &
-  // Certification page sets every body line and bullet at 16pt. 11pt read
-  // far too small on A3.
-  const BODY = sizeHalfPoints;
-  const src = String(html || "");
-  const paras: string[] = [];
-  // <p> and <div> are paragraph blocks (contentEditable emits <div> for new
-  // lines). <ul> is a bulleted list, <ol> a numbered one. Groups: 1 = list
-  // tag, 2 = list inner, 3 = block tag, 4 = block attributes (alignment lives
-  // there), 5 = block inner.
-  const blockRe =
-    /<(ul|ol)\b[^>]*>([\s\S]*?)<\/\1\s*>|<(p|div)\b([^>]*)>([\s\S]*?)<\/\3\s*>/gi;
-  // Alignment set from the toolbar. execCommand writes it as an inline
-  // style ("text-align: center"); a pasted document may use align="center".
-  const alignOf = (attrs: string): string => {
-    const m2 =
-      String(attrs || "").match(/text-align\s*:\s*(left|center|right|justify)/i) ||
-      String(attrs || "").match(/\balign\s*=\s*["']?(left|center|right|justify)/i);
-    if (!m2) return "";
-    const a = m2[1].toLowerCase();
-    return a === "justify" ? "both" : a;
+  const rows = inner.match(/<tr\b[^>]*>[\s\S]*?<\/tr\s*>/gi) || [];
+  type TCell = { html: string; attrs: string; head: boolean; span: number };
+  const grid: TCell[][] = [];
+  for (const row of rows) {
+    const cells: TCell[] = [];
+    const cellRe = /<(t[dh])\b([^>]*)>([\s\S]*?)<\/\1\s*>/gi;
+    let c: RegExpExecArray | null;
+    while ((c = cellRe.exec(row)) !== null) {
+      const spanRaw = /colspan\s*=\s*["']?(\d+)/i.exec(c[2] || "");
+      cells.push({
+        html: c[3],
+        attrs: c[2] || "",
+        head: c[1].toLowerCase() === "th",
+        span: Math.max(1, Number(spanRaw ? spanRaw[1] : 1) || 1),
+      });
+    }
+    if (cells.length) grid.push(cells);
+  }
+  if (!grid.length) return "";
+  const cols = Math.max(
+    1,
+    ...grid.map((r) => r.reduce((n, c) => n + c.span, 0))
+  );
+
+  const bordered =
+    /\bborder\s*=\s*["']?[1-9]/i.test(openTag) ||
+    /border[a-z-]*\s*:\s*[^;"']*\b(solid|double|dashed|dotted)\b/i.test(
+      openTag + inner
+    );
+  const line = (side: string) =>
+    bordered
+      ? `<w:${side} w:val="single" w:sz="6" w:space="0" w:color="BFC6CF"/>`
+      : `<w:${side} w:val="none" w:sz="0" w:space="0" w:color="auto"/>`;
+  const borders =
+    `<w:tblBorders>${line("top")}${line("left")}${line("bottom")}` +
+    `${line("right")}${line("insideH")}${line("insideV")}</w:tblBorders>`;
+
+  const body = grid
+    .map((cells) => {
+      const tcs = cells
+        .map((cell) => {
+          const pct = Math.round((5000 * cell.span) / cols);
+          const spanXml =
+            cell.span > 1 ? `<w:gridSpan w:val="${cell.span}"/>` : "";
+          const shade = cell.head
+            ? `<w:shd w:val="clear" w:color="auto" w:fill="F2F4F7"/>`
+            : "";
+          const jc = conclusionAlignOf(cell.attrs);
+          const pPr =
+            `<w:spacing w:before="20" w:after="20" w:line="264" w:lineRule="auto"/>` +
+            (jc ? `<w:jc w:val="${jc}"/>` : "");
+          // A cell can hold its own blocks (Word wraps cell text in <p>).
+          let content = /<(table|ul|ol|h[1-6]|p|div)\b/i.test(cell.html)
+            ? conclusionBlocksToOoxml(cell.html, BODY, images)
+            : "";
+          if (!content) {
+            // <th> is bold in the editor, so it is bold in Word too.
+            const html = cell.head ? `<strong>${cell.html}</strong>` : cell.html;
+            const runs = conclusionInlineRunsToOoxml(html, BODY, images);
+            content = `<w:p><w:pPr>${pPr}</w:pPr>${runs}</w:p>`;
+          }
+          // A cell must end with a paragraph for Word to open the file.
+          if (/<\/w:tbl>\s*$/.test(content)) content += `<w:p/>`;
+
+          return (
+            `<w:tc><w:tcPr><w:tcW w:w="${pct}" w:type="pct"/>${spanXml}${shade}` +
+            `<w:vAlign w:val="center"/></w:tcPr>${content}</w:tc>`
+          );
+        })
+        .join("");
+      return `<w:tr>${tcs}</w:tr>`;
+    })
+    .join("");
+
+  const gridCols = Array.from({ length: cols }, () => `<w:gridCol w:w="2000"/>`).join("");
+  return (
+    `<w:tbl><w:tblPr><w:tblW w:w="5000" w:type="pct"/>${borders}` +
+    `<w:tblCellMar><w:top w:w="40" w:type="dxa"/><w:left w:w="90" w:type="dxa"/>` +
+    `<w:bottom w:w="40" w:type="dxa"/><w:right w:w="90" w:type="dxa"/></w:tblCellMar>` +
+    `</w:tblPr><w:tblGrid>${gridCols}</w:tblGrid>${body}</w:tbl>` +
+    `<w:p><w:pPr><w:spacing w:before="0" w:after="80"/></w:pPr></w:p>`
+  );
+}
+
+/**
+ * Every block of the edited HTML, in order, as Word paragraphs and tables.
+ *
+ * Walks the markup rather than pattern-matching one block shape at a time, so
+ * what the editor shows is what the report prints: tables, headings, bullets,
+ * numbered lists, alignment, and plain text that sits outside any tag.
+ */
+function conclusionBlocksToOoxml(
+  src: string,
+  BODY: number,
+  images?: ConclusionImages
+): string {
+  const out: string[] = [];
+  const P_SPACING = `<w:spacing w:before="0" w:after="120" w:line="264" w:lineRule="auto"/>`;
+
+  const pushText = (htmlChunk: string, attrs: string) => {
+    const jc = conclusionAlignOf(attrs) || "left";
+    out.push(
+      `<w:p><w:pPr>${P_SPACING}<w:jc w:val="${jc}"/></w:pPr>` +
+        conclusionInlineRunsToOoxml(htmlChunk, BODY, images) +
+        `</w:p>`
+    );
   };
+  // Text that is not inside any block tag still has to print.
+  const pushLooseText = (chunk: string) => {
+    if (!chunk || !stripHtml(chunk).trim()) return;
+    pushText(chunk, "");
+  };
+
+  const openRe = /<(table|ul|ol|h[1-6]|p|div)\b([^>]*)>/gi;
+  let pos = 0;
   let m: RegExpExecArray | null;
-  while ((m = blockRe.exec(src)) !== null) {
-    if (m[1] !== undefined) {
-      // <ul>/<ol> → one list paragraph per <li>, numbered when ordered.
-      const ordered = m[1].toLowerCase() === "ol";
-      const liRe = /<li\b[^>]*>([\s\S]*?)<\/li>/gi;
+  while ((m = openRe.exec(src)) !== null) {
+    if (m.index < pos) continue; // already consumed as part of a block
+    pushLooseText(src.slice(pos, m.index));
+    const tag = m[1].toLowerCase();
+    const attrs = m[2] || "";
+    const close = conclusionFindClose(src, tag, openRe.lastIndex);
+    const inner = src.slice(openRe.lastIndex, close.start);
+
+    if (tag === "table") {
+      out.push(conclusionTableToOoxml(m[0], inner, BODY, images));
+    } else if (tag === "ul" || tag === "ol") {
+      const ordered = tag === "ol";
+      const liRe = /<li\b[^>]*>([\s\S]*?)<\/li\s*>/gi;
       let li: RegExpExecArray | null;
       let liNo = 0;
-      while ((li = liRe.exec(m[2])) !== null) {
+      while ((li = liRe.exec(inner)) !== null) {
         liNo += 1;
         // The number is written into the run rather than using a Word
         // numbering definition: the template ships no numbering.xml, and a
         // list that renumbers itself is not worth adding one part + three
         // relationships for.
-        const marker = ordered ? `${liNo}.  ` : "•  ";
+        const marker = ordered ? `${liNo}.  ` : "\u2022  ";
         const bullet =
           `<w:r><w:rPr><w:color w:val="111111"/><w:sz w:val="${BODY}"/><w:szCs w:val="${BODY}"/></w:rPr>` +
           `<w:t xml:space="preserve">${marker}</w:t></w:r>`;
-        paras.push(
+        out.push(
           `<w:p><w:pPr><w:spacing w:before="0" w:after="40" w:line="264" w:lineRule="auto"/>` +
             `<w:ind w:left="360" w:hanging="220"/></w:pPr>` +
             bullet +
@@ -1802,43 +1958,68 @@ function conclusionHtmlToOoxml(
             `</w:p>`
         );
       }
-    } else {
-      // <p>/<div> → one paragraph. The toolbar's alignment wins. With none
-      // set, justify normal prose (both edges) BUT left-align a paragraph
-      // holding hard line breaks - e.g. the "Issued By / For and on behalf
-      // of: / RACE LBI …" signature block. Justifying short <br/> lines
-      // spreads each word across the whole page.
-      const inner = m[5];
-      const chosen = alignOf(m[4] || "");
-      const jc = chosen || (/<br\b/i.test(inner) ? "left" : "both");
-      paras.push(
-        `<w:p><w:pPr><w:spacing w:before="0" w:after="120" w:line="264" w:lineRule="auto"/><w:jc w:val="${jc}"/></w:pPr>` +
-          conclusionInlineRunsToOoxml(inner, BODY, images) +
+    } else if (/^h[1-6]$/.test(tag)) {
+      // Headings used to vanish with the tables. Bold, a little larger than
+      // the body, and the size steps down by level.
+      const level = Number(tag.charAt(1));
+      const bump = [8, 6, 4, 2, 0, 0][level - 1] || 0;
+      const jc = conclusionAlignOf(attrs) || "left";
+      out.push(
+        `<w:p><w:pPr><w:spacing w:before="160" w:after="60" w:line="264" w:lineRule="auto"/>` +
+          `<w:jc w:val="${jc}"/><w:keepNext/></w:pPr>` +
+          conclusionInlineRunsToOoxml(
+            `<strong>${inner}</strong>`,
+            BODY + bump,
+            images
+          ) +
           `</w:p>`
       );
+    } else if (/<(table|ul|ol|h[1-6]|p|div)\b/i.test(inner)) {
+      // A wrapper, not a paragraph: go inside it.
+      out.push(conclusionBlocksToOoxml(inner, BODY, images));
+    } else {
+      pushText(inner, attrs);
     }
+
+    pos = close.end;
+    openRe.lastIndex = close.end;
   }
-  if (!paras.length) {
-    // Unknown markup → split the stripped text on blank lines so it is at least
-    // readable rather than one wall of text.
-    const txt = stripHtml(src) || "-";
-    for (const chunk of txt.split(/\n{2,}/)) {
-      const safe = chunk
-        .trim()
-        .replace(/&/g, "&amp;")
-        .replace(/</g, "&lt;")
-        .replace(/>/g, "&gt;");
-      if (!safe) continue;
-      paras.push(
-        `<w:p><w:pPr><w:spacing w:before="0" w:after="120" w:line="264" w:lineRule="auto"/></w:pPr>` +
-          `<w:r><w:rPr><w:color w:val="111111"/><w:sz w:val="${BODY}"/><w:szCs w:val="${BODY}"/></w:rPr>` +
-          `<w:t xml:space="preserve">${safe}</w:t></w:r></w:p>`
-      );
-    }
+  pushLooseText(src.slice(pos));
+  return out.join("");
+}
+
+function conclusionHtmlToOoxml(
+  html: string,
+  sizeHalfPoints = 32,
+  images?: ConclusionImages
+): string {
+  // 16pt (sz 32) by default - the reference report's Conclusion &
+  // Certification page sets every body line and bullet at 16pt. 11pt read
+  // far too small on A3.
+  const BODY = sizeHalfPoints;
+  const src = String(html || "");
+  const built = conclusionBlocksToOoxml(src, BODY, images);
+  if (built) return built;
+
+  // Unknown markup → split the stripped text on blank lines so it is at least
+  // readable rather than one wall of text.
+  const paras: string[] = [];
+  const txt = stripHtml(src) || "-";
+  for (const chunk of txt.split(/\n{2,}/)) {
+    const safe = chunk
+      .trim()
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;");
+    if (!safe) continue;
+    paras.push(
+      `<w:p><w:pPr><w:spacing w:before="0" w:after="120" w:line="264" w:lineRule="auto"/></w:pPr>` +
+        `<w:r><w:rPr><w:color w:val="111111"/><w:sz w:val="${BODY}"/><w:szCs w:val="${BODY}"/></w:rPr>` +
+        `<w:t xml:space="preserve">${safe}</w:t></w:r></w:p>`
+    );
   }
   return paras.join("");
 }
-
 function formatDateDDMMYYYYDot(d = new Date()) {
   const dd = String(d.getDate()).padStart(2, "0");
   const mm = String(d.getMonth() + 1).padStart(2, "0");
@@ -1852,22 +2033,19 @@ function formatDateDDMMYYYYDash(d = new Date()) {
 }
 
 /**
- * Survey date = when the reports were actually recorded (the EARLIEST
- * report's created_at), not the export/generation date. Report timestamps
- * are stored in UTC, so we shift by +5:30 and read UTC fields to get the
- * correct India calendar date regardless of the server's timezone. Falls
- * back to today if no report has a usable created_at.
+ * The date printed in the footer: the day this file is generated, in IST.
+ *
+ * It used to be the earliest point's created_at - the day the data was
+ * typed in - so a report sent out today could be stamped with a date days
+ * old, and a summary built from a different set of points could carry a
+ * different date from the detail report of the same project. The date on a
+ * report is the date it was issued, so both now print today.
+ *
+ * IST without depending on the server's own timezone: add 5h30m to the
+ * epoch and read the UTC parts back.
  */
-function formatSurveyDate(reports: Row[], sep: "." | "-"): string {
-  let earliest: number | null = null;
-  for (const r of reports || []) {
-    const raw = (r as Row)?.created_at;
-    if (!raw) continue;
-    const t = new Date(String(raw)).getTime();
-    if (Number.isFinite(t)) earliest = earliest == null ? t : Math.min(earliest, t);
-  }
-  const baseMs = earliest != null ? earliest : Date.now();
-  const ist = new Date(baseMs + 5.5 * 60 * 60 * 1000);
+function formatExportDate(sep: "." | "-"): string {
+  const ist = new Date(Date.now() + 5.5 * 60 * 60 * 1000);
   const dd = String(ist.getUTCDate()).padStart(2, "0");
   const mm = String(ist.getUTCMonth() + 1).padStart(2, "0");
   return `${dd}${sep}${mm}${sep}${ist.getUTCFullYear()}`;
@@ -3805,7 +3983,7 @@ export async function generateReenaDocx(options: ExportOptions): Promise<ExportR
         // have one. Silence here is what made this look like a render bug.
         console.warn("[flow chart] saved but could not be fetched - report will have NO chart:", fcUrl);
       } else {
-        const prepared = await prepareFlowChartImage(f.buffer, f.contentType);
+        const prepared = await prepareReportImage(f.buffer, f.contentType);
         if (!prepared) {
           console.warn("[flow chart] unusable image - report will have NO chart:", fcUrl);
         } else {
@@ -4590,7 +4768,7 @@ export async function generateReenaDocx(options: ExportOptions): Promise<ExportR
         console.warn("[conclusion image] could not be fetched - skipping:", src);
         continue;
       }
-      const prepared = await prepareFlowChartImage(f.buffer, f.contentType);
+      const prepared = await prepareReportImage(f.buffer, f.contentType);
       if (!prepared) {
         console.warn("[conclusion image] unusable format - skipping:", src);
         continue;
@@ -4625,8 +4803,8 @@ export async function generateReenaDocx(options: ExportOptions): Promise<ExportR
       console.warn("[conclusion image] load failed - skipping:", src, err);
     }
   }
-  const dateDot = formatSurveyDate(reports, ".");
-  const dateDash = formatSurveyDate(reports, "-");
+  const dateDot = formatExportDate(".");
+  const dateDash = formatExportDate("-");
 
   // ----- Step 7: Fetch image buffers. Each fetch must NEVER throw - it
   // returns null on any failure so the export can continue with fallbacks.
@@ -7169,16 +7347,37 @@ export async function generateReenaDocx(options: ExportOptions): Promise<ExportR
       //   OBSERVATION    : 32.0%  (reduced to give the width to GPS; still the
       //                            widest column, plenty for the description)
       //   REMARKS/ACTION : 16.2%
-      // We assume a usable content width of 14330 dxa (A4 ≈ 11906,
-      // Letter ≈ 12240; the template uses landscape so 14330 is a
-      // safe approximation). Each cell width is set in DXA so total
-      // sums correctly regardless of page-margin variance.
+      // The width is MEASURED off the section properties, not assumed.
+      // It used to be a flat 14330 dxa - an A4-landscape guess - on a page
+      // that is A3 landscape: 23811 twips wide, 520 of margin each side,
+      // so 22771 dxa of printable width. The table was drawn 5.5in narrower
+      // than its own page, which is why a chainage like "1264.88" broke
+      // across two lines inside a 0.55in KM column, why "E 81.7579833"
+      // wrapped in GPS, and why the OBSERVATION column was cramped enough
+      // to push rows tall. The photos underneath are already full width,
+      // so the table sat narrower than everything around it.
       // The CATEGORY column auto-sizes to the (enlarged) category icon so the
       // image is never clipped — the column updates based on its content. The
       // five remaining columns share the leftover width in their original
       // relative proportions. Column order:
       //   [GPS LOCATION, KM, LOCATION, CATEGORY, OBSERVATION, REMARKS/ACTION].
-      const TOTAL_DXA = 14330;
+      const pgSzMatch = /<w:pgSz\b[^>]*w:w="(\d+)"/.exec(xml);
+      const pgMarMatch = /<w:pgMar\b[^>]*\/>/.exec(xml);
+      const pgMarXml = pgMarMatch ? pgMarMatch[0] : "";
+      const marNum = (re: RegExp, fallback: number): number => {
+        const m = re.exec(pgMarXml);
+        return m ? Number(m[1]) : fallback;
+      };
+      const CONTENT_DXA = Math.max(
+        8000,
+        (pgSzMatch ? Number(pgSzMatch[1]) : 23811) -
+          marNum(/w:left="(\d+)"/, 520) -
+          marNum(/w:right="(\d+)"/, 520)
+      );
+      // Narrow leading "#" serial-number column (mirrors the website's point
+      // list) - just wide enough for a 3-digit number.
+      const SERIAL_COL_DXA = 560;
+      const TOTAL_DXA = CONTENT_DXA - SERIAL_COL_DXA;
       const PX_TO_DXA = 15; // 96 px = 1 in = 1440 dxa
       // Icon width + a little horizontal cell padding (left/right margins).
       const CATEGORY_COL_DXA = CATEGORY_ICON_SIZE[0] * PX_TO_DXA + 260;
@@ -7188,9 +7387,6 @@ export async function generateReenaDocx(options: ExportOptions): Promise<ExportR
       const OTHER_DXA = OTHER_PCTS.map((p) =>
         Math.round(REMAINING_DXA * (p / OTHER_SUM))
       );
-      // Narrow leading "#" serial-number column (mirrors the website's point
-      // list). ~0.4 in — just wide enough for a 2-3 digit number.
-      const SERIAL_COL_DXA = 560;
       const OBS_COL_DXA = [
         SERIAL_COL_DXA, // # (serial number)
         OTHER_DXA[0], // GPS LOCATION
@@ -7421,21 +7617,16 @@ export async function generateReenaDocx(options: ExportOptions): Promise<ExportR
               : trXml.replace(/(<w:tr\b[^>]*>)/, "$1<w:trPr><w:cantSplit/></w:trPr>");
           });
 
-          // 7. Fill the gaps: align DATA-row cells to the TOP. When an
-          //    Observation is long the row is tall, and vertically-centred
-          //    short cells (GPS / KM / Location) float in the middle with big
-          //    empty gaps above and below. Top alignment lines every cell up
-          //    with the first line of text — no gaps. The header row (first
-          //    <w:tr>) stays centred.
-          const alignTrs = out.match(/<w:tr\b[\s\S]*?<\/w:tr>/g) || [];
-          for (let ti = 1; ti < alignTrs.length; ti += 1) {
-            const tr = alignTrs[ti];
-            const topped = tr.replace(
-              /<w:vAlign w:val="center"\/>/g,
-              '<w:vAlign w:val="top"/>'
-            );
-            if (topped !== tr) out = out.replace(tr, topped);
-          }
+          // 7. Vertical alignment is left exactly as the template sets it:
+          //    every cell centred, header and data alike.
+          //
+          //    This pass used to force the data cells to the TOP, on the
+          //    reasoning that a tall row left short cells floating with gaps
+          //    above and below. In a real report it reads as broken instead:
+          //    the point number, GPS and KM sit at the top of the row while
+          //    the category icon sits in the middle and the location QR hangs
+          //    below the place name, so nothing lines up with anything. The
+          //    client reported it as the table alignment being missing.
 
           return out;
         }
@@ -8211,13 +8402,21 @@ export async function generateReenaDocx(options: ExportOptions): Promise<ExportR
         const SINGLE_STD_W_IN = OBSERVATION_PHOTO_SIZE[0] / 96;
         const SINGLE_STD_H_IN = OBSERVATION_PHOTO_SIZE[1] / 96;
         const SINGLE_ASPECT = SINGLE_STD_W_IN / SINGLE_STD_H_IN;
-        // A3 landscape is 11.69in tall. The body starts 1520 twips (1.056in)
-        // down - the header sits inside the red page border - and the footer
-        // and bottom margin take ~0.3in. The empty paragraph that carries the
-        // page break and the one between table and photo take ~0.17in each.
-        // That leaves ~9.99in for table + photo; 9.7 keeps a little slack for
-        // the renderer disagreeing with the measurement.
-        const PHOTO_FIT_USABLE_IN = 9.7;
+        // How much height a point's page really has for [table + photo].
+        //
+        // A3 landscape is 11.69in. The body starts 1520 twips (1.056in) down,
+        // the footer and bottom margin take ~0.65in, and the empty paragraphs
+        // that carry the page break and separate the table from the photo take
+        // ~0.19in each. That leaves roughly 9.6in on paper.
+        //
+        // 9.2, not 9.6: a report where the table measured 2.9in and the photo
+        // 6.6in - 9.5in in total, comfortably "inside" 9.6 - still pushed the
+        // photo onto a page of its own and left the rest of the page blank.
+        // The margin for error in this estimate is worth more than the last
+        // half inch of photo: across 450 real points only about a dozen get
+        // their photo trimmed at 9.2, by well under an inch, and none are left
+        // stranded on the next page.
+        const PHOTO_FIT_USABLE_IN = 9.2;
         const PHOTO_FIT_MIN_H_IN = 2.3; // smaller than this → next page instead
         // ---- MEASURED PAGE FIT -------------------------------------------
         //
@@ -10607,44 +10806,67 @@ export async function generateReenaDocx(options: ExportOptions): Promise<ExportR
         if (stageImageUrl) {
           try {
             const fetched = await fetchImageBuffer(stageImageUrl, "stageImage");
-            if (fetched && Buffer.isBuffer(fetched.buffer) && fetched.buffer.length > 0) {
+            // Re-encode before embedding. The upload accepts any image, and
+            // writing (say) JPEG bytes into a file called .png is exactly why
+            // this picture came out blank: Word goes by the extension and the
+            // [Content_Types] entry, not by what the bytes really are.
+            const prepared =
+              fetched && Buffer.isBuffer(fetched.buffer) && fetched.buffer.length > 0
+                ? await prepareReportImage(
+                    fetched.buffer,
+                    fetched.contentType,
+                    "stage summary"
+                  )
+                : null;
+            if (!fetched || !Buffer.isBuffer(fetched.buffer) || !fetched.buffer.length) {
+              console.warn("[stage summary] image could not be downloaded:", stageImageUrl);
+            } else if (!prepared) {
+              console.warn("[stage summary] image is not a format Word can draw:", stageImageUrl);
+            }
+            if (prepared) {
+              const siExt = prepared.ext;
               const ctFileSi = zip.file("[Content_Types].xml");
               if (ctFileSi) {
                 let ctXmlSi = ctFileSi.asText();
-                if (!ctXmlSi.includes('Extension="png"')) {
+                if (!ctXmlSi.includes(`Extension="${siExt}"`)) {
                   ctXmlSi = ctXmlSi.replace(
                     "</Types>",
-                    `<Default Extension="png" ContentType="image/png"/></Types>`
+                    `<Default Extension="${siExt}" ContentType="${prepared.contentType}"/></Types>`
                   );
                   zip.file("[Content_Types].xml", ctXmlSi);
                 }
               }
-              const siMedia = "word/media/stage_summary_image.png";
-              zip.file(siMedia, fetched.buffer);
+              const siMedia = `word/media/stage_summary_image.${siExt}`;
+              zip.file(siMedia, prepared.buffer);
               const siRelsFile = zip.file("word/_rels/document.xml.rels");
               let siRelsXml = siRelsFile ? siRelsFile.asText() : "";
               const siRId = "rIdStageSummaryImage";
               if (siRelsXml && !siRelsXml.includes(`Id="${siRId}"`)) {
                 siRelsXml = siRelsXml.replace(
                   "</Relationships>",
-                  `<Relationship Id="${siRId}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/stage_summary_image.png"/></Relationships>`
+                  `<Relationship Id="${siRId}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/stage_summary_image.${siExt}"/></Relationships>`
                 );
                 zip.file("word/_rels/document.xml.rels", siRelsXml);
               }
+              // 8in wide, and never taller than 6.5in - a tall chart at full
+              // width would push itself onto a page of its own.
               const EMU_PER_INCH_SI = 914400;
-              let siW = Math.round(8.0 * EMU_PER_INCH_SI);
-              let siH = Math.round(5.5 * EMU_PER_INCH_SI);
-              const sharpSi = getSharp();
-              if (sharpSi) {
-                try {
-                  const meta = await sharpSi(fetched.buffer).metadata();
-                  if (meta.width && meta.height && meta.width > 0) {
-                    siH = Math.round((siW * meta.height) / meta.width);
-                  }
-                } catch {
-                  /* keep fallback dims */
+              let wIn = 8.0;
+              let hIn = 5.5;
+              if (prepared.width > 0 && prepared.height > 0) {
+                hIn = (wIn * prepared.height) / prepared.width;
+                if (hIn > 6.5) {
+                  hIn = 6.5;
+                  wIn = (hIn * prepared.width) / prepared.height;
                 }
               }
+              const siW = Math.round(wIn * EMU_PER_INCH_SI);
+              const siH = Math.round(hIn * EMU_PER_INCH_SI);
+              console.log("[stage summary] image embedded", {
+                file: siMedia,
+                pixels: `${prepared.width}x${prepared.height}`,
+                inches: `${wIn.toFixed(2)} x ${hIn.toFixed(2)}`,
+              });
               stageContent =
                 `<w:p><w:pPr><w:jc w:val="center"/><w:spacing w:before="0" w:after="0"/><w:keepNext/><w:keepLines/></w:pPr>` +
                 `<w:r><w:drawing><wp:inline distT="0" distB="0" distL="0" distR="0">` +
