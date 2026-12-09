@@ -5640,13 +5640,23 @@ function useSpellCheck(
     }
   };
 
-  // Replace every whole-word occurrence of a misspelled token with the chosen
-  // fix, preserving the original capitalisation.
+  // Replace every whole-word occurrence of a misspelled token with the
+  // chosen fix, matching the capitalisation of each occurrence.
   const applySpellFix = (field: "description" | "remarks", token: string, sug: string) => {
-    const replacement = /^[A-Z]/.test(token) ? sug.charAt(0).toUpperCase() + sug.slice(1) : sug;
     const esc = token.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    const re = new RegExp(`(^|[^A-Za-z'’])${esc}(?![A-Za-z'’])`, "g");
-    const doReplace = (s: string) => s.replace(re, (_m, p1) => `${p1}${replacement}`);
+    // Case-INSENSITIVE. One finding covers "Widht" and "widht" alike -
+    // they are counted together - so a case-sensitive replace fixed only
+    // the occurrences that matched the first one seen, quietly left the
+    // rest misspelled, and still dropped the row as if it were done.
+    const re = new RegExp(`(^|[^A-Za-z'’])(${esc})(?![A-Za-z'’])`, "gi");
+    // Each occurrence keeps its own capitalisation, so a field typed in
+    // capitals stays in capitals instead of gaining a stray "Height".
+    const cased = (hit: string) => {
+      if (/[A-Z]/.test(hit) && hit === hit.toUpperCase()) return sug.toUpperCase();
+      if (/^[A-Z]/.test(hit)) return sug.charAt(0).toUpperCase() + sug.slice(1);
+      return sug;
+    };
+    const doReplace = (s: string) => s.replace(re, (_m, p1, hit) => `${p1}${cased(hit)}`);
     if (field === "description") {
       setDescription((s) => doReplace(s));
       setSpellDesc((l) => l.filter((x) => x.word !== token));
@@ -6665,13 +6675,23 @@ function EditReportModal({
     }
   };
 
-  // Replace every whole-word occurrence of a misspelled token with the chosen
-  // fix, preserving the original capitalisation.
+  // Replace every whole-word occurrence of a misspelled token with the
+  // chosen fix, matching the capitalisation of each occurrence.
   const applySpellFix = (field: "description" | "remarks", token: string, sug: string) => {
-    const replacement = /^[A-Z]/.test(token) ? sug.charAt(0).toUpperCase() + sug.slice(1) : sug;
     const esc = token.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    const re = new RegExp(`(^|[^A-Za-z'’])${esc}(?![A-Za-z'’])`, "g");
-    const doReplace = (s: string) => s.replace(re, (_m, p1) => `${p1}${replacement}`);
+    // Case-INSENSITIVE. One finding covers "Widht" and "widht" alike -
+    // they are counted together - so a case-sensitive replace fixed only
+    // the occurrences that matched the first one seen, quietly left the
+    // rest misspelled, and still dropped the row as if it were done.
+    const re = new RegExp(`(^|[^A-Za-z'’])(${esc})(?![A-Za-z'’])`, "gi");
+    // Each occurrence keeps its own capitalisation, so a field typed in
+    // capitals stays in capitals instead of gaining a stray "Height".
+    const cased = (hit: string) => {
+      if (/[A-Z]/.test(hit) && hit === hit.toUpperCase()) return sug.toUpperCase();
+      if (/^[A-Z]/.test(hit)) return sug.charAt(0).toUpperCase() + sug.slice(1);
+      return sug;
+    };
+    const doReplace = (s: string) => s.replace(re, (_m, p1, hit) => `${p1}${cased(hit)}`);
     if (field === "description") {
       setDescription((s) => doReplace(s));
       setSpellDesc((l) => l.filter((x) => x.word !== token));
