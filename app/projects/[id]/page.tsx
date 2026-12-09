@@ -5684,133 +5684,141 @@ function useSpellCheck(
   return { spellBusy, spellRun, spellDesc, spellRem, runSpellCheck, applySpellFix, ignoreSpellWord };
 }
 
-function SpellCheckPanel({ spell }: { spell: ReturnType<typeof useSpellCheck> }) {
-  const {
-    spellBusy, spellRun, spellDesc, spellRem,
-    runSpellCheck, applySpellFix, ignoreSpellWord,
-  } = spell;
-  return (
-    <div style={{ display: "grid", gap: 8 }}>
-      <div style={{ display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap" }}>
-        <button
-          type="button"
-          onClick={runSpellCheck}
-          disabled={spellBusy}
-          style={{
-            padding: "9px 16px",
-            borderRadius: 12,
-            border: "1px solid #C7D2FE",
-            background: "#EEF2FF",
-            color: "#3730A3",
-            fontWeight: 800,
-            fontSize: 13,
-            cursor: "pointer",
-            opacity: spellBusy ? 0.7 : 1,
-          }}
-          title="Check Description and Remarks for spelling mistakes"
-        >
-          {spellBusy ? "Checking…" : "🔤 Check spelling"}
-        </button>
-        {spellRun && !spellBusy && spellDesc.length === 0 && spellRem.length === 0 ? (
-          <span style={{ fontSize: 13, fontWeight: 800, color: "#067647" }}>
-            ✓ No spelling mistakes found
-          </span>
-        ) : null}
-      </div>
+type SpellCheckApi = {
+  spellBusy: boolean;
+  spellRun: boolean;
+  spellDesc: SpellMiss[];
+  spellRem: SpellMiss[];
+  runSpellCheck: () => void | Promise<void>;
+  applySpellFix: (field: "description" | "remarks", token: string, sug: string) => void;
+  ignoreSpellWord: (token: string) => void;
+};
 
-      {spellDesc.length > 0 || spellRem.length > 0 ? (
-        <div
-          style={{
-            border: "1px solid #FECACA",
-            background: "#FFFBFA",
-            borderRadius: 12,
-            padding: 12,
-            display: "grid",
-            gap: 10,
-          }}
-        >
-          {(
-            [
-              ["description", "In Description", spellDesc],
-              ["remarks", "In Remarks / Action", spellRem],
-            ] as const
-          ).map(([field, label, list]) =>
-            list.length ? (
-              <div key={field} style={{ display: "grid", gap: 6 }}>
-                <div
-                  style={{
-                    fontSize: 12,
-                    fontWeight: 800,
-                    color: "#6B7280",
-                    textTransform: "uppercase",
-                    letterSpacing: 0.3,
-                  }}
-                >
-                  {label}
-                </div>
-                {list.map((m) => (
-                  <div
-                    key={m.word}
-                    style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}
-                  >
-                    <span
-                      style={{
-                        fontWeight: 800,
-                        color: "#B42318",
-                        textDecoration: "underline wavy #F97066",
-                      }}
-                    >
-                      {m.word}
-                    </span>
-                    <span style={{ color: "#98A2B3" }}>→</span>
-                    {m.suggestions.length ? (
-                      m.suggestions.map((s) => (
-                        <button
-                          key={s}
-                          type="button"
-                          onClick={() => applySpellFix(field, m.word, s)}
-                          style={{
-                            padding: "4px 10px",
-                            borderRadius: 999,
-                            border: "1px solid #A6F4C5",
-                            background: "#ECFDF3",
-                            color: "#067647",
-                            fontWeight: 800,
-                            fontSize: 13,
-                            cursor: "pointer",
-                          }}
-                        >
-                          {/^[A-Z]/.test(m.word) ? s.charAt(0).toUpperCase() + s.slice(1) : s}
-                        </button>
-                      ))
-                    ) : (
-                      <span style={{ fontSize: 12, color: "#98A2B3" }}>no suggestion</span>
-                    )}
-                    <button
-                      type="button"
-                      onClick={() => ignoreSpellWord(m.word)}
-                      style={{
-                        padding: "4px 10px",
-                        borderRadius: 999,
-                        border: "1px solid #E5E7EB",
-                        background: "#fff",
-                        color: "#475467",
-                        fontWeight: 700,
-                        fontSize: 12,
-                        cursor: "pointer",
-                        marginLeft: "auto",
-                      }}
-                      title="Not a mistake — stop flagging this word on this computer"
-                    >
-                      Ignore
-                    </button>
-                  </div>
-                ))}
-              </div>
-            ) : null
-          )}
-        </div>
+/** The "Check spelling" button and its all-clear message. */
+function SpellCheckButton({ spell }: { spell: SpellCheckApi }) {
+  const { spellBusy, spellRun, spellDesc, spellRem, runSpellCheck } = spell;
+  return (
+    <div style={{ display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap" }}>
+      <button
+        type="button"
+        onClick={runSpellCheck}
+        disabled={spellBusy}
+        style={{
+          padding: "9px 16px",
+          borderRadius: 12,
+          border: "1px solid #C7D2FE",
+          background: "#EEF2FF",
+          color: "#3730A3",
+          fontWeight: 800,
+          fontSize: 13,
+          cursor: "pointer",
+          opacity: spellBusy ? 0.7 : 1,
+        }}
+        title="Check Description and Remarks for spelling mistakes"
+      >
+        {spellBusy ? "Checking…" : "🔤 Check spelling"}
+      </button>
+      {spellRun && !spellBusy && spellDesc.length === 0 && spellRem.length === 0 ? (
+        <span style={{ fontSize: 13, fontWeight: 800, color: "#067647" }}>
+          ✓ No spelling mistakes found
+        </span>
       ) : null}
+    </div>
+  );
+}
+
+/**
+ * The mistakes found in ONE field, rendered directly beneath that field so
+ * a correction sits next to the text it belongs to instead of in a single
+ * list further down the form.
+ */
+function SpellCheckFindings({
+  spell,
+  field,
+}: {
+  spell: SpellCheckApi;
+  field: "description" | "remarks";
+}) {
+  const { applySpellFix, ignoreSpellWord } = spell;
+  const list = field === "description" ? spell.spellDesc : spell.spellRem;
+  if (!list.length) return null;
+  return (
+    <div
+      style={{
+        border: "1px solid #FECACA",
+        background: "#FFFBFA",
+        borderRadius: 12,
+        padding: 12,
+        display: "grid",
+        gap: 6,
+      }}
+    >
+      <div
+        style={{
+          fontSize: 12,
+          fontWeight: 800,
+          color: "#6B7280",
+          textTransform: "uppercase",
+          letterSpacing: 0.3,
+        }}
+      >
+        {field === "description" ? "In Description" : "In Remarks / Action"}
+      </div>
+      {list.map((m) => (
+        <div key={m.word} style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+          <span
+            style={{
+              fontWeight: 800,
+              color: "#B42318",
+              textDecoration: "underline wavy #F97066",
+            }}
+          >
+            {m.word}
+          </span>
+          <span style={{ color: "#98A2B3" }}>→</span>
+          {m.suggestions.length ? (
+            m.suggestions.map((s) => (
+              <button
+                key={s}
+                type="button"
+                onClick={() => applySpellFix(field, m.word, s)}
+                style={{
+                  padding: "4px 10px",
+                  borderRadius: 999,
+                  border: "1px solid #A6F4C5",
+                  background: "#ECFDF3",
+                  color: "#067647",
+                  fontWeight: 800,
+                  fontSize: 13,
+                  cursor: "pointer",
+                }}
+              >
+                {/^[A-Z]/.test(m.word) ? s.charAt(0).toUpperCase() + s.slice(1) : s}
+              </button>
+            ))
+          ) : (
+            <span style={{ fontSize: 12, color: "#98A2B3" }}>no suggestion</span>
+          )}
+          <button
+            type="button"
+            onClick={() => ignoreSpellWord(m.word)}
+            style={{
+              padding: "4px 10px",
+              borderRadius: 999,
+              border: "1px solid #E5E7EB",
+              background: "#fff",
+              color: "#475467",
+              fontWeight: 700,
+              fontSize: 12,
+              cursor: "pointer",
+              marginLeft: "auto",
+            }}
+            title="Not a mistake — stop flagging this word on this computer"
+          >
+            Ignore
+          </button>
+        </div>
+      ))}
     </div>
   );
 }
@@ -5977,6 +5985,8 @@ function InsertReportModal({
               resize: "vertical",
             }}
           />
+          <SpellCheckButton spell={spell} />
+          <SpellCheckFindings spell={spell} field="description" />
         </div>
 
 
@@ -6000,6 +6010,7 @@ function InsertReportModal({
               resize: "vertical",
             }}
           />
+          <SpellCheckFindings spell={spell} field="remarks" />
         </div>
 
         <div style={{ display: "grid", gap: 8 }}>
@@ -6025,9 +6036,6 @@ function InsertReportModal({
             <option value="red">Red</option>
           </select>
         </div>
-
-        {/* ---- Spell check (Description + Remarks) ---- */}
-        <SpellCheckPanel spell={spell} />
 
         <div style={{ display: "grid", gap: 8 }}>
           <div style={styles.routeLabel}>Photos (optional)</div>
@@ -6716,6 +6724,13 @@ function EditReportModal({
     setSpellRem((l) => l.filter((x) => strip(x.word) !== w));
   };
 
+  // The same shape useSpellCheck returns, so the button and the per-field
+  // finding lists below are the one implementation, not a second copy.
+  const spell: SpellCheckApi = {
+    spellBusy, spellRun, spellDesc, spellRem,
+    runSpellCheck, applySpellFix, ignoreSpellWord,
+  };
+
   // NE Coordinates (editable). Prefer latitude/longitude, fall back to loc_*.
   const initLat =
     (report as { latitude?: number | null }).latitude ??
@@ -7114,6 +7129,8 @@ function EditReportModal({
               resize: "vertical",
             }}
           />
+          <SpellCheckButton spell={spell} />
+          <SpellCheckFindings spell={spell} field="description" />
         </div>
 
         <div style={{ display: "grid", gap: 8 }}>
@@ -7136,6 +7153,7 @@ function EditReportModal({
               resize: "vertical",
             }}
           />
+          <SpellCheckFindings spell={spell} field="remarks" />
         </div>
 
         <div style={{ display: "grid", gap: 8 }}>
@@ -7162,129 +7180,6 @@ function EditReportModal({
           </select>
         </div>
 
-        {/* ---- Spell check ---- */}
-        <div style={{ display: "grid", gap: 8 }}>
-          <div style={{ display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap" }}>
-            <button
-              type="button"
-              onClick={runSpellCheck}
-              disabled={spellBusy}
-              style={{
-                padding: "9px 16px",
-                borderRadius: 12,
-                border: "1px solid #C7D2FE",
-                background: "#EEF2FF",
-                color: "#3730A3",
-                fontWeight: 800,
-                fontSize: 13,
-                cursor: "pointer",
-                opacity: spellBusy ? 0.7 : 1,
-              }}
-              title="Check Description and Remarks for spelling mistakes"
-            >
-              {spellBusy ? "Checking…" : "🔤 Check spelling"}
-            </button>
-            {spellRun && !spellBusy && spellDesc.length === 0 && spellRem.length === 0 ? (
-              <span style={{ fontSize: 13, fontWeight: 800, color: "#067647" }}>
-                ✓ No spelling mistakes found
-              </span>
-            ) : null}
-          </div>
-
-          {spellDesc.length > 0 || spellRem.length > 0 ? (
-            <div
-              style={{
-                border: "1px solid #FECACA",
-                background: "#FFFBFA",
-                borderRadius: 12,
-                padding: 12,
-                display: "grid",
-                gap: 10,
-              }}
-            >
-              {(
-                [
-                  ["description", "In Description", spellDesc],
-                  ["remarks", "In Remarks / Action", spellRem],
-                ] as const
-              ).map(([field, label, list]) =>
-                list.length ? (
-                  <div key={field} style={{ display: "grid", gap: 6 }}>
-                    <div
-                      style={{
-                        fontSize: 12,
-                        fontWeight: 800,
-                        color: "#6B7280",
-                        textTransform: "uppercase",
-                        letterSpacing: 0.3,
-                      }}
-                    >
-                      {label}
-                    </div>
-                    {list.map((m) => (
-                      <div
-                        key={m.word}
-                        style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}
-                      >
-                        <span
-                          style={{
-                            fontWeight: 800,
-                            color: "#B42318",
-                            textDecoration: "underline wavy #F97066",
-                          }}
-                        >
-                          {m.word}
-                        </span>
-                        <span style={{ color: "#98A2B3" }}>→</span>
-                        {m.suggestions.length ? (
-                          m.suggestions.map((s) => (
-                            <button
-                              key={s}
-                              type="button"
-                              onClick={() => applySpellFix(field, m.word, s)}
-                              style={{
-                                padding: "4px 10px",
-                                borderRadius: 999,
-                                border: "1px solid #A6F4C5",
-                                background: "#ECFDF3",
-                                color: "#067647",
-                                fontWeight: 800,
-                                fontSize: 13,
-                                cursor: "pointer",
-                              }}
-                            >
-                              {/^[A-Z]/.test(m.word) ? s.charAt(0).toUpperCase() + s.slice(1) : s}
-                            </button>
-                          ))
-                        ) : (
-                          <span style={{ fontSize: 12, color: "#98A2B3" }}>no suggestion</span>
-                        )}
-                        <button
-                          type="button"
-                          onClick={() => ignoreSpellWord(m.word)}
-                          style={{
-                            padding: "4px 10px",
-                            borderRadius: 999,
-                            border: "1px solid #E5E7EB",
-                            background: "#fff",
-                            color: "#475467",
-                            fontWeight: 700,
-                            fontSize: 12,
-                            cursor: "pointer",
-                            marginLeft: "auto",
-                          }}
-                          title="Not a mistake — stop flagging this word on this computer"
-                        >
-                          Ignore
-                        </button>
-                      </div>
-                    ))}
-                  </div>
-                ) : null
-              )}
-            </div>
-          ) : null}
-        </div>
 
         {/* ---- Photos ---- */}
         <div style={{ display: "grid", gap: 8 }}>
