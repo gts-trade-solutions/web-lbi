@@ -54,7 +54,10 @@ let mlPromise: Promise<MapLibreModule> | null = null;
  */
 export function loadMapLibre(): Promise<MapLibreModule> {
   if (!mlPromise) {
-    mlPromise = import("maplibre-gl").then((m) => {
+    // The tile probe runs alongside the library download, so it costs no
+    // extra wait: both have to finish before a map can be built anyway.
+    const tiles = pickTileMode();
+    mlPromise = import("maplibre-gl").then(async (m) => {
       const ml = ((m as any).default ?? m) as MapLibreModule;
       try {
         const api = ml as unknown as {
@@ -75,6 +78,7 @@ export function loadMapLibre(): Promise<MapLibreModule> {
       } catch (err) {
         console.warn("[routemap] could not set the worker url:", err);
       }
+      await tiles;
       return ml;
     });
   }
@@ -85,12 +89,71 @@ const ESRI_ATTR =
   'Imagery &copy; <a href="https://www.esri.com/">Esri</a>, Maxar, Earthstar Geographics';
 const OSM_ATTR = '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>';
 
-const IMAGERY_URL =
-  "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}";
-const LABELS_URL =
-  "https://server.arcgisonline.com/ArcGIS/rest/services/Reference/World_Boundaries_and_Places/MapServer/tile/{z}/{y}/{x}";
-const STREETS_URL =
-  "https://server.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/{z}/{y}/{x}";
+const ESRI = {
+  imagery:
+    "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
+  labels:
+    "https://server.arcgisonline.com/ArcGIS/rest/services/Reference/World_Boundaries_and_Places/MapServer/tile/{z}/{y}/{x}",
+  streets:
+    "https://server.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/{z}/{y}/{x}",
+};
+
+type TileKind = keyof typeof ESRI;
+
+/**
+ * Where the basemap tiles come from.
+ *
+ * "proxy" - through this app's own server (/api/map-tiles). The browser
+ *   then only ever talks to the host it loaded the page from, which is what
+ *   makes the map work on a network that cannot reach arcgisonline.com.
+ *   Both basemaps came up blank there, with no error a user could act on.
+ * "direct" - straight to Esri, the old behaviour, used when this server
+ *   cannot fetch a tile itself (no outbound internet). Then a browser that
+ *   CAN reach Esri still gets its map.
+ */
+type TileMode = "proxy" | "direct";
+let TILE_MODE: TileMode = "proxy";
+
+function tileUrl(kind: TileKind): string {
+  if (TILE_MODE === "direct") return ESRI[kind];
+  const origin = typeof window !== "undefined" ? window.location.origin : "";
+  // {z}/{x}/{y}, the ordinary order - the proxy swaps it for ArcGIS.
+  return `${origin}/api/map-tiles/${kind}/{z}/{x}/{y}`;
+}
+
+/**
+ * Ask the server for one tile before the map is built, and remember which
+ * way round worked. One 256-byte request at zoom 0, once per page.
+ */
+async function pickTileMode(): Promise<void> {
+  if (typeof window === "undefined") return;
+  try {
+    const abort = new AbortController();
+    const timer = setTimeout(() => abort.abort(), 8000);
+    const res = await fetch(`${window.location.origin}/api/map-tiles/imagery/0/0/0`, {
+      signal: abort.signal,
+      cache: "no-store",
+    });
+    clearTimeout(timer);
+    TILE_MODE = res.ok ? "proxy" : "direct";
+    if (!res.ok) {
+      console.warn(
+        "[routemap] the server could not fetch a map tile (" +
+          res.status +
+          ") - using Esri directly, which needs this computer to reach arcgisonline.com"
+      );
+    }
+  } catch (err) {
+    TILE_MODE = "direct";
+    console.warn("[routemap] map tile proxy unreachable - using Esri directly:", err);
+  }
+  console.log("[routemap] basemap tiles via", TILE_MODE);
+}
+
+/** Which way the tiles are being fetched, for the on-screen diagnostic. */
+export function tileMode(): TileMode {
+  return TILE_MODE;
+}
 
 /** A raster-only style — no glyph or sprite server needed. */
 export function styleFor(kind: MapKind): StyleSpecification {
@@ -100,7 +163,7 @@ export function styleFor(kind: MapKind): StyleSpecification {
       sources: {
         base: {
           type: "raster",
-          tiles: [STREETS_URL],
+          tiles: [tileUrl("streets")],
           tileSize: 256,
           maxzoom: 19,
           attribution: ESRI_ATTR + ", " + OSM_ATTR,
@@ -117,14 +180,14 @@ export function styleFor(kind: MapKind): StyleSpecification {
     sources: {
       imagery: {
         type: "raster",
-        tiles: [IMAGERY_URL],
+        tiles: [tileUrl("imagery")],
         tileSize: 256,
         maxzoom: 19,
         attribution: ESRI_ATTR,
       },
       labels: {
         type: "raster",
-        tiles: [LABELS_URL],
+        tiles: [tileUrl("labels")],
         tileSize: 256,
         maxzoom: 19,
       },
@@ -209,7 +272,11 @@ function addArrowImage(map: MlMap): void {
 export class RouteLine {
   private map: MlMap;
   private id: string;
+  private opts: { color: string; width: number; id: string; arrows?: boolean };
+  /** The last path given, so it can be redrawn after a basemap swap. */
+  private lastPath: LatLng[] = [];
   private removed = false;
+  private onStyle: (() => void) | null = null;
   /** True when the source/layer could not be created at all. */
   failed = false;
 
@@ -219,6 +286,33 @@ export class RouteLine {
   ) {
     this.map = map;
     this.id = opts.id;
+    this.opts = opts;
+    this.install();
+
+    // Switching the base map calls setStyle(), and MapLibre throws away
+    // EVERY source and layer added at runtime when it does - this line, its
+    // casing and the direction arrows included. Nothing put them back, so
+    // the route disappeared the moment anyone switched between Satellite
+    // and Streets, and only a full page reload brought it back.
+    this.onStyle = () => {
+      if (this.removed) return;
+      // Still there: an ordinary styledata tick (a tile batch, a layer
+      // tweak), not a style swap.
+      if (this.map.getSource(`line-${this.id}`)) return;
+      this.install();
+      if (this.lastPath.length >= 2) this.setPath(this.lastPath);
+    };
+    try {
+      this.map.on("styledata", this.onStyle);
+    } catch (err) {
+      console.warn("[routemap] could not watch for basemap changes:", err);
+    }
+  }
+
+  /** Add the source, the line layer and (optionally) the arrows. */
+  private install(): void {
+    const map = this.map;
+    const opts = this.opts;
     const srcId = `line-${this.id}`;
     try {
       if (!map.getSource(srcId)) {
@@ -239,6 +333,7 @@ export class RouteLine {
           paint: { "line-color": opts.color, "line-width": opts.width },
         });
       }
+      this.failed = false;
     } catch (err) {
       // Loudly: with no source there is no route on the map, and silence
       // here is what made an empty map look like a routing problem.
@@ -277,6 +372,7 @@ export class RouteLine {
 
   setPath(points: LatLng[]): void {
     if (this.removed) return;
+    this.lastPath = points;
     const src = this.map.getSource(`line-${this.id}`) as
       | { setData: (d: unknown) => void }
       | undefined;
@@ -302,6 +398,14 @@ export class RouteLine {
   setMap(target: unknown): void {
     if (target !== null || this.removed) return;
     this.removed = true;
+    if (this.onStyle) {
+      try {
+        this.map.off("styledata", this.onStyle);
+      } catch {
+        /* map already gone */
+      }
+      this.onStyle = null;
+    }
     const srcId = `line-${this.id}`;
     try {
       if (this.map.getLayer(`arrow-${this.id}`)) this.map.removeLayer(`arrow-${this.id}`);

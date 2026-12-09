@@ -18,6 +18,7 @@ import {
   RouteLine,
   RouteMap,
   loadMapLibre,
+  tileMode,
   type MapKind,
 } from "../../../../lib/routeMapLibre";
 import { useParams, useSearchParams, useRouter } from "next/navigation";
@@ -1220,7 +1221,7 @@ export default function RouteMapPage() {
         setMapDiag(
           (prev) =>
             prev ||
-            `canvases ${canvases} · route layers ${routeLayers.length} · line points ${lineCoords} · path ${routeInfo.road ? "roads" : "straight"}`
+            `canvases ${canvases} · route layers ${routeLayers.length} · line points ${lineCoords} · path ${routeInfo.road ? "roads" : "straight"} · tiles ${tileMode()}`
         );
 
         // Explain a straight route when it happens. Roads come from Google when
