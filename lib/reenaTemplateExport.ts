@@ -6850,7 +6850,7 @@ export async function generateReenaDocx(options: ExportOptions): Promise<ExportR
 
           // Table 2 — key obstacle summary, one row per point. Exact reference
           // colours + widths: navy header 183153, striped light-blue CAEDFB.
-          const t2cols = [1362, 2358, 2376, 988, 2690, 5813, 7174];
+          const t2cols = [900, 2400, 2900, 1000, 2400, 3200, 5100, 4861];
           const t2Head =
             "<w:tr>" +
             cell("Sl No", { w: t2cols[0], bold: true, fill: "183153", color: "FFFFFF", align: "center" }) +
@@ -6860,6 +6860,7 @@ export async function generateReenaDocx(options: ExportOptions): Promise<ExportR
             cell("Obstruction", { w: t2cols[4], bold: true, fill: "183153", color: "FFFFFF" }) +
             cell("Score Parameter", { w: t2cols[5], bold: true, fill: "183153", color: "FFFFFF" }) +
             cell("Recommendation", { w: t2cols[6], bold: true, fill: "183153", color: "FFFFFF" }) +
+            cell("Remarks / Action", { w: t2cols[7], bold: true, fill: "183153", color: "FFFFFF" }) +
             "</w:tr>";
           const t2Body = (observations || [])
             .map((o: any, i: number) => {
@@ -6867,11 +6868,16 @@ export async function generateReenaDocx(options: ExportOptions): Promise<ExportR
               const risk = riskKeyOf(o, diff);
               const f = i % 2 === 0 ? "CAEDFB" : null; // striped light-blue rows
               const gps = [o.gpsLat, o.gpsLon].filter((x) => x && x !== "-").join(" ");
-              const rec =
-                String(o.observation || "")
+              const plain = (v: unknown) =>
+                String(v || "")
                   .replace(/<[^>]+>/g, " ")
                   .replace(/\s+/g, " ")
-                  .trim() || String(o.remarks || "").replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
+                  .trim();
+              const rec = plain(o.observation);
+              // The point's Remarks / Action, exactly as the detail table
+              // prints it: what the surveyor typed, or the standard action
+              // for the route-difficulty colour when they typed nothing.
+              const act = plain(o.remarks);
               return (
                 "<w:tr>" +
                 cell(String(i + 1), { w: t2cols[0], align: "center", fill: f }) +
@@ -6881,6 +6887,7 @@ export async function generateReenaDocx(options: ExportOptions): Promise<ExportR
                 cell(deriveObstruction(o.category), { w: t2cols[4], fill: f }) +
                 cell(deriveScore(risk), { w: t2cols[5], fill: f }) +
                 cell(rec || "-", { w: t2cols[6], fill: f }) +
+                cell(act || "-", { w: t2cols[7], fill: f }) +
                 "</w:tr>"
               );
             })

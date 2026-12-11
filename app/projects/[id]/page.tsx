@@ -1,6 +1,11 @@
 "use client";
 
 import { toast } from "../../../components/Toast";
+import {
+  useSpellCheck,
+  SpellCheckButton,
+  SpellCheckFindings,
+} from "../../../components/SpellCheck";
 import { confirmDialog } from "../../../components/ConfirmDialog";
 import PhotoAnnotator from "../../../components/PhotoAnnotator";
 import PhotoCropper from "../../../components/PhotoCropper";
@@ -744,10 +749,10 @@ function parseLatLng(text: string): { lat: number | null; lon: number | null } {
   };
 }
 
-// ✅ spacing used for sort_order
-const SORT_STEP = 10;
-// ✅ if gap becomes too small, we renumber everything to 10,20,30...
-const MIN_GAP = 1;
+// Row spacing (10, 20, 30, ...) and the decision about where an inserted
+// row goes now both live on the server - see
+// app/api/projects/[id]/reports/renumber and the afterReportId branch of
+// app/api/projects/[id]/reports.
 
 
 // ✅ Category options for new report creation (dropdown + custom)
@@ -1120,6 +1125,22 @@ export default function ProjectReportsPage() {
   const kmOrderIssues = useMemo(
     () => findKmOrderIssues(filteredSortedReports),
     [filteredSortedReports]
+  );
+
+  /**
+   * Points with GPS but no place name stored.
+   *
+   * These are the rows reading "Set location". The report does work a name
+   * out for them while it builds, so the document is not wrong - but the
+   * name cannot be checked or corrected beforehand, and doing it during
+   * the export is what makes a long export slow.
+   */
+  const missingLocationCount = useMemo(
+    () =>
+      reports.filter(
+        (r) => !rowLocation(r) && reportLat(r) !== null && reportLon(r) !== null
+      ).length,
+    [reports]
   );
 
   const stats = useMemo(() => {
@@ -1848,42 +1869,104 @@ export default function ProjectReportsPage() {
   const [coordSaving, setCoordSaving] = useState(false);
   // Work out the missing place names from GPS, in one go.
   const [fillLocBusy, setFillLocBusy] = useState(false);
+  // What the button says while it works, so a job lasting several minutes
+  // shows it is still moving instead of looking frozen.
+  const [fillLocNote, setFillLocNote] = useState("");
+  const fillLocStopRef = useRef(false);
 
+  /**
+   * Work out the place name for every point that has none.
+   *
+   * The free map service allows about one lookup a second, so the server
+   * does a batch at a time rather than holding one request open for the
+   * whole job. This used to mean the surveyor had to press the button
+   * again for each batch - on a 300-point route, five more presses - and
+   * most people pressed once, saw a few names appear and reported the
+   * locations as missing. It now keeps going by itself until the project
+   * is done, reporting progress as it goes.
+   */
   const fillLocations = async () => {
     if (fillLocBusy || !projectId) return;
-    const missing = reports.filter((r) => !rowLocation(r)).length;
-    if (!missing) {
+    if (!reports.some((r) => !rowLocation(r))) {
       toast("Every point already has a location.");
       return;
     }
+    const missing = reports.filter(
+      (r) => !rowLocation(r) && reportLat(r) !== null && reportLon(r) !== null
+    ).length;
+    if (!missing) {
+      toast("The points with no place name have no GPS either, so there is nothing to work one out from.");
+      return;
+    }
+    const mins = Math.max(1, Math.round((missing * 1.1) / 60));
     const ok = await confirmDialog(
-      `Work out the place name for ${missing} point(s) from their GPS? ` +
-        `The free map service allows about one lookup a second, so this runs in ` +
-        `batches of 60 and takes about a minute each time. Names you have typed ` +
-        `yourself are left alone.`,
+      `Work out the place name for ${missing} point(s) from their GPS?\n\n` +
+        `The free map service allows about one lookup a second, so this takes ` +
+        `around ${mins} minute${mins === 1 ? "" : "s"}. It carries on by itself until ` +
+        `every point is done - keep this page open. Anything you typed yourself is ` +
+        `left alone, and you can stop it at any time.`,
       { confirmText: "Fill locations" }
     );
     if (!ok) return;
+
+    fillLocStopRef.current = false;
+    setFillLocBusy(true);
+    let filledTotal = 0;
+    let last: any = null;
+    // Set when a whole batch came back with nothing named and there was
+    // still work left: that is the lookup service being unreachable, not
+    // bad data, and saying so stops people hunting for a fault here.
+    let serviceDown = false;
     try {
-      setFillLocBusy(true);
-      const data = await apiRequestJson(
-        `/api/projects/${encodeURIComponent(projectId)}/resolve-locations`,
-        { method: "POST" }
-      );
-      await fetchReports(q, sortDir, vmFilter);
-      const filled = Number(data?.filled || 0);
-      const failed = Number(data?.failed || 0);
-      const noGps = Number(data?.noGps || 0);
-      const remaining = Number(data?.remaining || 0);
-      toast(
-        `Filled ${filled} location(s).` +
-          (remaining ? ` ${remaining} still to do — press Fill locations again.` : "") +
-          (failed ? ` ${failed} could not be worked out — type those in.` : "") +
-          (noGps ? ` ${noGps} have no GPS.` : "")
-      );
+      for (;;) {
+        if (fillLocStopRef.current) break;
+        const data = await apiRequestJson(
+          `/api/projects/${encodeURIComponent(projectId)}/resolve-locations`,
+          { method: "POST" }
+        );
+        last = data;
+        const filled = Number(data?.filled || 0);
+        const remaining = Number(data?.remaining || 0);
+        filledTotal += filled;
+        await fetchReports(q, sortDir, vmFilter);
+        if (remaining <= 0) break;
+        // A batch that named nothing will not do any better on the next
+        // one: it just tried every point that is left and all of them
+        // failed. Stopping here avoids looping forever over them.
+        if (filled === 0) {
+          serviceDown = true;
+          break;
+        }
+        setFillLocNote(`${filledTotal} done, ${remaining} to go`);
+      }
+      // The final batch saw every point that was still unnamed, so its own
+      // counts are the true end state - adding up the batches would count
+      // a point that failed in each one over and over.
+      const failed = Number(last?.failed || 0);
+      const noGps = Number(last?.noGps || 0);
+      if (serviceDown) {
+        toast(
+          `Stopped after ${filledTotal} location(s): the place-name service did not ` +
+            `answer for a whole batch. It is a free service and is sometimes busy - ` +
+            `press Fill locations again in a few minutes to carry on from here.`
+        );
+      } else {
+        toast(
+          (fillLocStopRef.current
+            ? `Stopped. Filled ${filledTotal} location(s).`
+            : `Filled ${filledTotal} location(s).`) +
+            (failed ? ` ${failed} could not be worked out - type those in.` : "") +
+            (noGps ? ` ${noGps} have no GPS.` : "")
+        );
+      }
     } catch (e: any) {
-      toast(e?.message || "Could not work out the locations");
+      toast(
+        (filledTotal ? `Filled ${filledTotal} before it stopped. ` : "") +
+          (e?.message || "Could not work out the locations")
+      );
     } finally {
+      fillLocStopRef.current = false;
+      setFillLocNote("");
       setFillLocBusy(false);
     }
   };
@@ -2861,24 +2944,15 @@ export default function ProjectReportsPage() {
   };
 
   // ✅ re-number all reports in this project to have safe gaps (10,20,30...)
+  // Space the rows out again as 10, 20, 30, ... The server does the whole
+  // project in one statement. This used to fetch every report and send one
+  // PUT per row - 450 round trips on a real survey, minutes of waiting.
   const renumberSortOrders = async () => {
     if (!projectId) return;
-
-    const data = await apiRequestJson(`/api/projects/${encodeURIComponent(projectId)}/reports?sort=asc`, {
-      method: "GET",
-    });
-    const rows = ((data?.reports || []) as ReportRow[]).slice();
-    for (let i = 0; i < rows.length; i++) {
-      const id = rows[i].id;
-      const nextOrder = (i + 1) * SORT_STEP;
-      // update only if different (avoid extra writes)
-      if ((rows[i].sort_order ?? null) !== nextOrder) {
-        await apiRequestJson(`/api/reports/${encodeURIComponent(id)}`, {
-          method: "PUT",
-          body: JSON.stringify({ sort_order: nextOrder }),
-        });
-      }
-    }
+    await apiRequestJson(
+      `/api/projects/${encodeURIComponent(projectId)}/reports/renumber`,
+      { method: "POST" }
+    );
   };
 
   // ✅ insert a report exactly after 'afterId'
@@ -2945,33 +3019,30 @@ export default function ProjectReportsPage() {
     const idx = list.findIndex((x) => x.id === afterId);
     if (idx === -1) throw new Error("Insert position not found.");
 
-    // Ensure current row has sort_order; if not, renumber first
+    // The SERVER places the new row: it shifts every row after this one
+    // up by one and takes the freed number, in a single statement.
+    //
+    // This used to be worked out here instead, by halving the gap to the
+    // next row - and bulk import numbers points 1, 2, 3, ..., so the gap
+    // was always 1, every insert fell into the "too tight" branch, and it
+    // renumbered the WHOLE project before adding anything. On a 450-point
+    // survey that was hundreds of requests; anyone who gave up waiting and
+    // refreshed found their point had never been created.
     const after = list[idx];
-    const next = list[idx + 1] || null;
 
-    const afterOrder = Number(after.sort_order);
-    const nextOrder = next ? Number(next.sort_order) : NaN;
-
-    if (!Number.isFinite(afterOrder)) {
+    // A row with no sort_order at all (older data) still has to be spaced
+    // out first, or the server has nothing to insert after. Note the
+    // explicit null check: Number(null) is 0, which IS finite, so testing
+    // the converted value alone would let an unordered row through and the
+    // new point would land at the top of the list instead.
+    if (
+      after.sort_order === null ||
+      after.sort_order === undefined ||
+      !Number.isFinite(Number(after.sort_order))
+    ) {
       await renumberSortOrders();
       await fetchReports(q, sortDir, vmFilter);
       return insertReportAfter(afterId, payload);
-    }
-
-    let newOrder: number;
-
-    if (next && Number.isFinite(nextOrder)) {
-      const gap = nextOrder - afterOrder;
-      if (gap <= 1) {
-        // too tight -> renumber then retry
-        await renumberSortOrders();
-        await fetchReports(q, sortDir, vmFilter);
-        return insertReportAfter(afterId, payload);
-      }
-      newOrder = afterOrder + Math.floor(gap / 2);
-    } else {
-      // inserting at end
-      newOrder = afterOrder + SORT_STEP;
     }
 
     const authUser = await getAuthUserFromApi();
@@ -3002,7 +3073,9 @@ export default function ProjectReportsPage() {
           remarks_action: payload.remarksAction?.trim() || null,
           difficulty: payload.difficulty ? payload.difficulty : "green",
           created_at: nowIso,
-          sort_order: newOrder,
+          // No sort_order on purpose: sending one makes the API use it
+          // verbatim and skip the shift, which is what forced the
+          // renumber-the-whole-project path above.
           ...coordFields,
         }),
       });
@@ -3010,7 +3083,6 @@ export default function ProjectReportsPage() {
       console.error("[ADD REPORT API ERROR]", {
         projectId,
         afterReportId: afterId,
-        newOrder,
         error: err?.message || String(err),
         detail: err?.detail || null,
         code: err?.code || null,
@@ -3025,7 +3097,6 @@ export default function ProjectReportsPage() {
       console.error("[ADD REPORT API ERROR]", {
         projectId,
         afterReportId: afterId,
-        newOrder,
         error: "API returned no report id",
         response: ins,
       });
@@ -3035,7 +3106,7 @@ export default function ProjectReportsPage() {
       projectId,
       afterReportId: afterId,
       newReportId: newId,
-      newSortOrder: newOrder,
+      newSortOrder: ins?.report?.sort_order ?? null,
     });
 
     // ✅ Photos (optional)
@@ -4676,6 +4747,51 @@ export default function ProjectReportsPage() {
                 </div>
               </div>
             )}
+            {missingLocationCount > 0 && !fillLocBusy && (
+              <div
+                style={{
+                  margin: "0 0 12px",
+                  padding: "10px 14px",
+                  borderRadius: 10,
+                  background: "#FFFAEB",
+                  border: "1px solid #FEC84B",
+                  color: "#B54708",
+                  fontWeight: 800,
+                  display: "flex",
+                  alignItems: "center",
+                  gap: 12,
+                  flexWrap: "wrap",
+                }}
+              >
+                <span>
+                  📍 {missingLocationCount} point
+                  {missingLocationCount === 1 ? " has" : "s have"} no place name yet
+                  {missingLocationCount === 1 ? "" : " (they read \u201cSet location\u201d)"}.
+                </span>
+                <span style={{ fontWeight: 700, color: "#93370D" }}>
+                  The report works them out while it builds, which is what makes a long
+                  export slow. Fill them in now and you can check them first.
+                </span>
+                <button
+                  type="button"
+                  onClick={fillLocations}
+                  style={{
+                    marginLeft: "auto",
+                    padding: "8px 14px",
+                    borderRadius: 10,
+                    fontWeight: 900,
+                    fontSize: 13,
+                    cursor: "pointer",
+                    whiteSpace: "nowrap",
+                    border: "1px solid #B54708",
+                    background: "#B54708",
+                    color: "#fff",
+                  }}
+                >
+                  📍 Fill them in
+                </button>
+              </div>
+            )}
             <div
               style={{
                 display: "flex",
@@ -4727,8 +4843,29 @@ export default function ProjectReportsPage() {
                         color: "#344054",
                       }}
                     >
-                      {fillLocBusy ? "📍 Working…" : "📍 Fill locations"}
+                      {fillLocBusy
+                        ? `📍 ${fillLocNote || "Working…"}`
+                        : `📍 Fill locations${missingLocationCount ? ` (${missingLocationCount})` : ""}`}
                     </button>
+                    {fillLocBusy ? (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          fillLocStopRef.current = true;
+                          setFillLocNote("stopping…");
+                        }}
+                        title="Stop after the batch running now. Everything already worked out is kept."
+                        style={{
+                          ...btnBase,
+                          cursor: "pointer",
+                          border: "1px solid #FDA29B",
+                          background: "#FEF3F2",
+                          color: "#B42318",
+                        }}
+                      >
+                        Stop
+                      </button>
+                    ) : null}
                     <button
                       type="button"
                       onClick={() => exportPinnedSummary("docx")}
@@ -5598,231 +5735,6 @@ export default function ProjectReportsPage() {
 }
 
 /** ✅ Small modal to create a new report exactly at a position */
-// ---- Shared in-app spell check (offline, server-side dictionary) ----
-// Used by BOTH the "Add Report" (new point) and "Edit Report" modals so the
-// checker works identically whether you are adding a point or editing one.
-// (Previously it existed only in the Edit modal, so adding a new point had no
-// spell check.)
-type SpellMiss = { word: string; suggestions: string[]; count: number };
-
-function useSpellCheck(
-  description: string,
-  setDescription: React.Dispatch<React.SetStateAction<string>>,
-  remarksAction: string,
-  setRemarksAction: React.Dispatch<React.SetStateAction<string>>
-) {
-  const [spellBusy, setSpellBusy] = useState(false);
-  const [spellRun, setSpellRun] = useState(false);
-  const [spellDesc, setSpellDesc] = useState<SpellMiss[]>([]);
-  const [spellRem, setSpellRem] = useState<SpellMiss[]>([]);
-
-  const runSpellCheck = async () => {
-    setSpellBusy(true);
-    try {
-      let ignore: string[] = [];
-      try { ignore = JSON.parse(localStorage.getItem("lbi_spell_ignore") || "[]"); } catch {}
-      const res = await fetch("/api/spellcheck", {
-        method: "POST",
-        credentials: "include",
-        headers: { "Content-Type": "application/json", ...authHeaders() },
-        body: JSON.stringify({ fields: { description, remarks: remarksAction }, ignore }),
-      });
-      const data = await res.json().catch(() => ({} as any));
-      setSpellDesc(Array.isArray(data?.results?.description) ? data.results.description : []);
-      setSpellRem(Array.isArray(data?.results?.remarks) ? data.results.remarks : []);
-      setSpellRun(true);
-    } catch {
-      setSpellDesc([]);
-      setSpellRem([]);
-      setSpellRun(true);
-    } finally {
-      setSpellBusy(false);
-    }
-  };
-
-  // Replace every whole-word occurrence of a misspelled token with the
-  // chosen fix, matching the capitalisation of each occurrence.
-  const applySpellFix = (field: "description" | "remarks", token: string, sug: string) => {
-    const esc = token.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    // Case-INSENSITIVE. One finding covers "Widht" and "widht" alike -
-    // they are counted together - so a case-sensitive replace fixed only
-    // the occurrences that matched the first one seen, quietly left the
-    // rest misspelled, and still dropped the row as if it were done.
-    const re = new RegExp(`(^|[^A-Za-z'’])(${esc})(?![A-Za-z'’])`, "gi");
-    // Each occurrence keeps its own capitalisation, so a field typed in
-    // capitals stays in capitals instead of gaining a stray "Height".
-    const cased = (hit: string) => {
-      if (/[A-Z]/.test(hit) && hit === hit.toUpperCase()) return sug.toUpperCase();
-      if (/^[A-Z]/.test(hit)) return sug.charAt(0).toUpperCase() + sug.slice(1);
-      return sug;
-    };
-    const doReplace = (s: string) => s.replace(re, (_m, p1, hit) => `${p1}${cased(hit)}`);
-    if (field === "description") {
-      setDescription((s) => doReplace(s));
-      setSpellDesc((l) => l.filter((x) => x.word !== token));
-    } else {
-      setRemarksAction((s) => doReplace(s));
-      setSpellRem((l) => l.filter((x) => x.word !== token));
-    }
-  };
-
-  // Teach the checker a word (persist in this browser) so it stops flagging it.
-  const ignoreSpellWord = (token: string) => {
-    const w = token.replace(/['’]/g, "").toLowerCase();
-    try {
-      const cur: string[] = JSON.parse(localStorage.getItem("lbi_spell_ignore") || "[]");
-      if (!cur.includes(w)) {
-        cur.push(w);
-        localStorage.setItem("lbi_spell_ignore", JSON.stringify(cur));
-      }
-    } catch {}
-    const strip = (t: string) => t.replace(/['’]/g, "").toLowerCase();
-    setSpellDesc((l) => l.filter((x) => strip(x.word) !== w));
-    setSpellRem((l) => l.filter((x) => strip(x.word) !== w));
-  };
-
-  return { spellBusy, spellRun, spellDesc, spellRem, runSpellCheck, applySpellFix, ignoreSpellWord };
-}
-
-type SpellCheckApi = {
-  spellBusy: boolean;
-  spellRun: boolean;
-  spellDesc: SpellMiss[];
-  spellRem: SpellMiss[];
-  runSpellCheck: () => void | Promise<void>;
-  applySpellFix: (field: "description" | "remarks", token: string, sug: string) => void;
-  ignoreSpellWord: (token: string) => void;
-};
-
-/** The "Check spelling" button and its all-clear message. */
-function SpellCheckButton({ spell }: { spell: SpellCheckApi }) {
-  const { spellBusy, spellRun, spellDesc, spellRem, runSpellCheck } = spell;
-  return (
-    <div style={{ display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap" }}>
-      <button
-        type="button"
-        onClick={runSpellCheck}
-        disabled={spellBusy}
-        style={{
-          padding: "9px 16px",
-          borderRadius: 12,
-          border: "1px solid #C7D2FE",
-          background: "#EEF2FF",
-          color: "#3730A3",
-          fontWeight: 800,
-          fontSize: 13,
-          cursor: "pointer",
-          opacity: spellBusy ? 0.7 : 1,
-        }}
-        title="Check Description and Remarks for spelling mistakes"
-      >
-        {spellBusy ? "Checking…" : "🔤 Check spelling"}
-      </button>
-      {spellRun && !spellBusy && spellDesc.length === 0 && spellRem.length === 0 ? (
-        <span style={{ fontSize: 13, fontWeight: 800, color: "#067647" }}>
-          ✓ No spelling mistakes found
-        </span>
-      ) : null}
-    </div>
-  );
-}
-
-/**
- * The mistakes found in ONE field, rendered directly beneath that field so
- * a correction sits next to the text it belongs to instead of in a single
- * list further down the form.
- */
-function SpellCheckFindings({
-  spell,
-  field,
-}: {
-  spell: SpellCheckApi;
-  field: "description" | "remarks";
-}) {
-  const { applySpellFix, ignoreSpellWord } = spell;
-  const list = field === "description" ? spell.spellDesc : spell.spellRem;
-  if (!list.length) return null;
-  return (
-    <div
-      style={{
-        border: "1px solid #FECACA",
-        background: "#FFFBFA",
-        borderRadius: 12,
-        padding: 12,
-        display: "grid",
-        gap: 6,
-      }}
-    >
-      <div
-        style={{
-          fontSize: 12,
-          fontWeight: 800,
-          color: "#6B7280",
-          textTransform: "uppercase",
-          letterSpacing: 0.3,
-        }}
-      >
-        {field === "description" ? "In Description" : "In Remarks / Action"}
-      </div>
-      {list.map((m) => (
-        <div key={m.word} style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
-          <span
-            style={{
-              fontWeight: 800,
-              color: "#B42318",
-              textDecoration: "underline wavy #F97066",
-            }}
-          >
-            {m.word}
-          </span>
-          <span style={{ color: "#98A2B3" }}>→</span>
-          {m.suggestions.length ? (
-            m.suggestions.map((s) => (
-              <button
-                key={s}
-                type="button"
-                onClick={() => applySpellFix(field, m.word, s)}
-                style={{
-                  padding: "4px 10px",
-                  borderRadius: 999,
-                  border: "1px solid #A6F4C5",
-                  background: "#ECFDF3",
-                  color: "#067647",
-                  fontWeight: 800,
-                  fontSize: 13,
-                  cursor: "pointer",
-                }}
-              >
-                {/^[A-Z]/.test(m.word) ? s.charAt(0).toUpperCase() + s.slice(1) : s}
-              </button>
-            ))
-          ) : (
-            <span style={{ fontSize: 12, color: "#98A2B3" }}>no suggestion</span>
-          )}
-          <button
-            type="button"
-            onClick={() => ignoreSpellWord(m.word)}
-            style={{
-              padding: "4px 10px",
-              borderRadius: 999,
-              border: "1px solid #E5E7EB",
-              background: "#fff",
-              color: "#475467",
-              fontWeight: 700,
-              fontSize: 12,
-              cursor: "pointer",
-              marginLeft: "auto",
-            }}
-            title="Not a mistake — stop flagging this word on this computer"
-          >
-            Ignore
-          </button>
-        </div>
-      ))}
-    </div>
-  );
-}
-
 function InsertReportModal({
   afterIndex,
   onClose,
@@ -6653,83 +6565,9 @@ function EditReportModal({
   const [saving, setSaving] = useState(false);
 
   // ---- In-app spell check (offline, server-side dictionary) ----
-  type SpellMiss = { word: string; suggestions: string[]; count: number };
-  const [spellBusy, setSpellBusy] = useState(false);
-  const [spellRun, setSpellRun] = useState(false);
-  const [spellDesc, setSpellDesc] = useState<SpellMiss[]>([]);
-  const [spellRem, setSpellRem] = useState<SpellMiss[]>([]);
-
-  const runSpellCheck = async () => {
-    setSpellBusy(true);
-    try {
-      let ignore: string[] = [];
-      try { ignore = JSON.parse(localStorage.getItem("lbi_spell_ignore") || "[]"); } catch {}
-      const res = await fetch("/api/spellcheck", {
-        method: "POST",
-        credentials: "include",
-        headers: { "Content-Type": "application/json", ...authHeaders() },
-        body: JSON.stringify({ fields: { description, remarks: remarksAction }, ignore }),
-      });
-      const data = await res.json().catch(() => ({} as any));
-      setSpellDesc(Array.isArray(data?.results?.description) ? data.results.description : []);
-      setSpellRem(Array.isArray(data?.results?.remarks) ? data.results.remarks : []);
-      setSpellRun(true);
-    } catch {
-      setSpellDesc([]);
-      setSpellRem([]);
-      setSpellRun(true);
-    } finally {
-      setSpellBusy(false);
-    }
-  };
-
-  // Replace every whole-word occurrence of a misspelled token with the
-  // chosen fix, matching the capitalisation of each occurrence.
-  const applySpellFix = (field: "description" | "remarks", token: string, sug: string) => {
-    const esc = token.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    // Case-INSENSITIVE. One finding covers "Widht" and "widht" alike -
-    // they are counted together - so a case-sensitive replace fixed only
-    // the occurrences that matched the first one seen, quietly left the
-    // rest misspelled, and still dropped the row as if it were done.
-    const re = new RegExp(`(^|[^A-Za-z'’])(${esc})(?![A-Za-z'’])`, "gi");
-    // Each occurrence keeps its own capitalisation, so a field typed in
-    // capitals stays in capitals instead of gaining a stray "Height".
-    const cased = (hit: string) => {
-      if (/[A-Z]/.test(hit) && hit === hit.toUpperCase()) return sug.toUpperCase();
-      if (/^[A-Z]/.test(hit)) return sug.charAt(0).toUpperCase() + sug.slice(1);
-      return sug;
-    };
-    const doReplace = (s: string) => s.replace(re, (_m, p1, hit) => `${p1}${cased(hit)}`);
-    if (field === "description") {
-      setDescription((s) => doReplace(s));
-      setSpellDesc((l) => l.filter((x) => x.word !== token));
-    } else {
-      setRemarksAction((s) => doReplace(s));
-      setSpellRem((l) => l.filter((x) => x.word !== token));
-    }
-  };
-
-  // Teach the checker a word (persist in this browser) so it stops flagging it.
-  const ignoreSpellWord = (token: string) => {
-    const w = token.replace(/['’]/g, "").toLowerCase();
-    try {
-      const cur: string[] = JSON.parse(localStorage.getItem("lbi_spell_ignore") || "[]");
-      if (!cur.includes(w)) {
-        cur.push(w);
-        localStorage.setItem("lbi_spell_ignore", JSON.stringify(cur));
-      }
-    } catch {}
-    const strip = (t: string) => t.replace(/['’]/g, "").toLowerCase();
-    setSpellDesc((l) => l.filter((x) => strip(x.word) !== w));
-    setSpellRem((l) => l.filter((x) => strip(x.word) !== w));
-  };
-
-  // The same shape useSpellCheck returns, so the button and the per-field
-  // finding lists below are the one implementation, not a second copy.
-  const spell: SpellCheckApi = {
-    spellBusy, spellRun, spellDesc, spellRem,
-    runSpellCheck, applySpellFix, ignoreSpellWord,
-  };
+  // The same hook the Add form and the Route map's Edit box use, so a
+  // correction behaves the same wherever a point is written.
+  const spell = useSpellCheck(description, setDescription, remarksAction, setRemarksAction);
 
   // NE Coordinates (editable). Prefer latitude/longitude, fall back to loc_*.
   const initLat =

@@ -18,7 +18,6 @@ import {
   RouteLine,
   RouteMap,
   loadMapLibre,
-  tileMode,
   type MapKind,
 } from "../../../../lib/routeMapLibre";
 import { useParams, useSearchParams, useRouter } from "next/navigation";
@@ -121,6 +120,12 @@ const MAP_CATEGORY_OPTIONS = [
   "Bend",
   "Junction right",
 ] as const;
+
+import {
+  useSpellCheck,
+  SpellCheckButton,
+  SpellCheckFindings,
+} from "../../../../components/SpellCheck";
 
 function authHeaders(): Record<string, string> {
   const token =
@@ -268,6 +273,10 @@ export default function RouteMapPage() {
   // What the map itself reports, shown on screen rather than only in the
   // console - the people hitting these problems send screenshots.
   const [mapDiag, setMapDiag] = useState<string>("");
+  // How many tiles / sources MapLibre has complained about. Counted live,
+  // because the complaint about the imagery coming and going is the kind
+  // of fault a single first-error message cannot show.
+  const [mapErrorCount, setMapErrorCount] = useState(0);
   const [ready, setReady] = useState(false);
   const [current, setCurrent] = useState<number>(-1);
   const [playing, setPlaying] = useState(false);
@@ -305,6 +314,7 @@ export default function RouteMapPage() {
   // the report and then appears here AND in the shared link.
   const mediaInputRef = useRef<HTMLInputElement | null>(null);
   const [uploadingMedia, setUploadingMedia] = useState(false);
+  const [deletingMedia, setDeletingMedia] = useState(false);
 
   // The lightbox image wrapper. The drawing engine that used to live here
   // was removed when the route map moved to the shared PhotoAnnotator.
@@ -906,6 +916,50 @@ export default function RouteMapPage() {
     }
   };
 
+  /**
+   * Remove the photo or clip currently on screen from this point.
+   *
+   * The points grid has had this for a long time; the route map had no way
+   * to undo a wrong upload without leaving the map, finding the row and
+   * doing it there.
+   */
+  const deleteCurrentMedia = async () => {
+    if (!lightbox || deletingMedia) return;
+    const photoId = lbPhotoIds[lbIndex] || "";
+    if (!photoId) {
+      alert("This photo cannot be deleted - reopen the point and try again.");
+      return;
+    }
+    const what = isVideoUrl(lbPhotos[lbIndex] || "") ? "video" : "photo";
+    if (!window.confirm(`Delete this ${what} from the point? This cannot be undone.`)) return;
+    setDeletingMedia(true);
+    try {
+      const res = await fetch(
+        `/api/reports/${encodeURIComponent(lightbox.reportId)}/photos?photoId=${encodeURIComponent(photoId)}`,
+        { method: "DELETE", credentials: "include", headers: authHeaders() }
+      );
+      const data = await res.json().catch(() => ({} as any));
+      if (!res.ok) throw new Error(data?.error || "Delete failed");
+      // Drop the cached preview so the pin's thumbnail is fetched again
+      // rather than still showing what was just deleted.
+      delete photoCacheRef.current[lightbox.reportId];
+      const rows = await fetchAllPhotos(lightbox.reportId);
+      if (!rows.length) {
+        // That was the only one - there is nothing left to look at.
+        setLightbox(null);
+        return;
+      }
+      setLbPhotos(rows.map((p) => p.url));
+      setLbPhotoIds(rows.map((p) => p.id));
+      // Stay on the same position, and step back when the last one went.
+      setLbIndex((i) => Math.min(i, rows.length - 1));
+    } catch (err) {
+      alert((err as { message?: string })?.message || "Could not delete it.");
+    } finally {
+      setDeletingMedia(false);
+    }
+  };
+
   // Bridge clicks on the InfoWindow image (raw HTML) to the React lightbox.
   useEffect(() => {
     (window as any).__route3dLightbox = (url: string, reportId: string) => {
@@ -928,6 +982,7 @@ export default function RouteMapPage() {
   const openPointEditor = (p: ReportPoint | null | undefined) => {
     if (!p || isShare) return;
     setEditErr(null);
+    spell.resetSpellCheck();
     setEdit({
       id: p.id,
       n: p.n,
@@ -937,6 +992,26 @@ export default function RouteMapPage() {
       difficulty: p.difficulty,
     });
   };
+
+  // The checker works on plain strings, but this screen keeps the point
+  // being edited as one object - so each field gets a small setter of the
+  // shape the shared hook expects.
+  const setEditField = (
+    key: "description" | "remarks"
+  ): React.Dispatch<React.SetStateAction<string>> => {
+    return (value) =>
+      setEdit((d) => {
+        if (!d) return d;
+        const next = typeof value === "function" ? (value as (p: string) => string)(d[key]) : value;
+        return { ...d, [key]: next };
+      });
+  };
+  const spell = useSpellCheck(
+    edit?.description || "",
+    setEditField("description"),
+    edit?.remarks || "",
+    setEditField("remarks")
+  );
 
   const saveEdit = async () => {
     if (!edit || editBusy) return;
@@ -1032,7 +1107,10 @@ export default function RouteMapPage() {
           center: bounds.getCenter(),
           zoom: 10,
           kind: mapKindRef.current,
-          onError: (msg) => setMapDiag((prev) => prev || `map error: ${msg}`),
+          onError: (msg) => {
+            setMapErrorCount((n) => n + 1);
+            setMapDiag((prev) => prev || `map error: ${msg}`);
+          },
         });
         created = map;
         // Layers (the route line) can only be added once the style is in.
@@ -1221,7 +1299,7 @@ export default function RouteMapPage() {
         setMapDiag(
           (prev) =>
             prev ||
-            `canvases ${canvases} · route layers ${routeLayers.length} · line points ${lineCoords} · path ${routeInfo.road ? "roads" : "straight"} · tiles ${tileMode()}`
+            `canvases ${canvases} · route layers ${routeLayers.length} · line points ${lineCoords} · path ${routeInfo.road ? "roads" : "straight"}`
         );
 
         // Explain a straight route when it happens. Roads come from Google when
@@ -1520,6 +1598,7 @@ export default function RouteMapPage() {
               }}
             >
               🛈 {mapDiag}
+              {mapErrorCount ? ` · map errors ${mapErrorCount}` : ""}
             </div>
           ) : null}
 
@@ -1873,6 +1952,30 @@ export default function RouteMapPage() {
                     </span>
                   </div>
                 ) : null}
+
+                {/* Last, and apart from the rest: this is the one that
+                    throws something away. */}
+                {!isShare && total > 0 ? (
+                  <div style={styles.drawPanel}>
+                    <button
+                      style={{
+                        ...styles.drawBtn,
+                        border: "1px solid #FDA29B",
+                        background: "#FEF3F2",
+                        color: "#B42318",
+                        opacity: deletingMedia ? 0.7 : 1,
+                        cursor: deletingMedia ? "wait" : "pointer",
+                      }}
+                      onClick={deleteCurrentMedia}
+                      disabled={deletingMedia}
+                      title="Remove this photo or video from the point"
+                    >
+                      {deletingMedia
+                        ? "Deleting…"
+                        : `🗑 Delete this ${isVideoUrl(curUrl) ? "video" : "photo"}`}
+                    </button>
+                  </div>
+                ) : null}
               </div>
 
               <button style={styles.lightboxClose} onClick={() => setLightbox(null)}>
@@ -1939,6 +2042,7 @@ export default function RouteMapPage() {
               onChange={(e) => setEdit((d) => (d ? { ...d, description: e.target.value } : d))}
               style={{ ...styles.modalInput, resize: "vertical", lineHeight: 1.45, fontFamily: "inherit" }}
             />
+            <SpellCheckFindings spell={spell} field="description" dark label="In Observation" />
 
             <label style={styles.modalLabel}>Remarks / Action</label>
             <textarea
@@ -1948,6 +2052,11 @@ export default function RouteMapPage() {
               onChange={(e) => setEdit((d) => (d ? { ...d, remarks: e.target.value } : d))}
               style={{ ...styles.modalInput, resize: "vertical", lineHeight: 1.45, fontFamily: "inherit" }}
             />
+            <SpellCheckFindings spell={spell} field="remarks" dark />
+
+            <div style={{ marginTop: 12 }}>
+              <SpellCheckButton spell={spell} dark />
+            </div>
 
             <label style={styles.modalLabel}>Route difficulty (the pin colour)</label>
             <select

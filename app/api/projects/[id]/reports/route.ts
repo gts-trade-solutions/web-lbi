@@ -268,12 +268,23 @@ export async function POST(request: Request, context: Ctx) {
       const bodySortOrder = Number(body?.sort_order);
       if (Number.isFinite(bodySortOrder)) {
         resolvedSortOrder = bodySortOrder;
-      } else if (prevReport && typeof prevReport.sort_order !== "undefined") {
+      } else if (
+        prevReport &&
+        prevReport.sort_order !== null &&
+        typeof prevReport.sort_order !== "undefined"
+      ) {
+        // null is excluded above on purpose: Number(null) is 0, so an
+        // unordered previous row would otherwise shift the whole project
+        // and put the new one at the very top.
         const afterSortOrderRaw = Number(prevReport.sort_order);
         if (Number.isFinite(afterSortOrderRaw)) {
           try {
+            // Highest first. Without the ORDER BY, MySQL can hit a row
+            // whose new number still belongs to the row in front of it,
+            // which a unique index on (project_id, sort_order) rejects.
             await pool.query(
-              "UPDATE reports SET sort_order = sort_order + 1 WHERE project_id = ? AND sort_order > ?",
+              "UPDATE reports SET sort_order = sort_order + 1 " +
+                "WHERE project_id = ? AND sort_order > ? ORDER BY sort_order DESC",
               [projectId, afterSortOrderRaw]
             );
           } catch (shiftErr) {

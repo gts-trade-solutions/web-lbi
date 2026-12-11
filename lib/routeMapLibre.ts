@@ -54,10 +54,7 @@ let mlPromise: Promise<MapLibreModule> | null = null;
  */
 export function loadMapLibre(): Promise<MapLibreModule> {
   if (!mlPromise) {
-    // The tile probe runs alongside the library download, so it costs no
-    // extra wait: both have to finish before a map can be built anyway.
-    const tiles = pickTileMode();
-    mlPromise = import("maplibre-gl").then(async (m) => {
+    mlPromise = import("maplibre-gl").then((m) => {
       const ml = ((m as any).default ?? m) as MapLibreModule;
       try {
         const api = ml as unknown as {
@@ -78,7 +75,6 @@ export function loadMapLibre(): Promise<MapLibreModule> {
       } catch (err) {
         console.warn("[routemap] could not set the worker url:", err);
       }
-      await tiles;
       return ml;
     });
   }
@@ -89,70 +85,26 @@ const ESRI_ATTR =
   'Imagery &copy; <a href="https://www.esri.com/">Esri</a>, Maxar, Earthstar Geographics';
 const OSM_ATTR = '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>';
 
-const ESRI = {
-  imagery:
-    "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
-  labels:
-    "https://server.arcgisonline.com/ArcGIS/rest/services/Reference/World_Boundaries_and_Places/MapServer/tile/{z}/{y}/{x}",
-  streets:
-    "https://server.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/{z}/{y}/{x}",
-};
-
-type TileKind = keyof typeof ESRI;
+/** The three tile sets app/api/map-tiles serves. */
+type TileKind = "imagery" | "labels" | "streets";
 
 /**
- * Where the basemap tiles come from.
+ * Basemap tiles come through this app's own server, so the browser only
+ * ever talks to the host it loaded the page from. That is what makes the
+ * map work on a network that cannot reach arcgisonline.com, where both
+ * basemaps came up blank.
  *
- * "proxy" - through this app's own server (/api/map-tiles). The browser
- *   then only ever talks to the host it loaded the page from, which is what
- *   makes the map work on a network that cannot reach arcgisonline.com.
- *   Both basemaps came up blank there, with no error a user could act on.
- * "direct" - straight to Esri, the old behaviour, used when this server
- *   cannot fetch a tile itself (no outbound internet). Then a browser that
- *   CAN reach Esri still gets its map.
+ * There is no "which source shall we use" decision here any more. One
+ * probe request used to choose for the whole page, so a single slow reply
+ * pinned the session to the direct Esri urls - blank on such a network,
+ * until a reload happened to probe faster. The server falls back per tile
+ * instead: if it cannot fetch one, it redirects the browser to Esri, and
+ * that choice is made fresh for every tile.
  */
-type TileMode = "proxy" | "direct";
-let TILE_MODE: TileMode = "proxy";
-
 function tileUrl(kind: TileKind): string {
-  if (TILE_MODE === "direct") return ESRI[kind];
   const origin = typeof window !== "undefined" ? window.location.origin : "";
   // {z}/{x}/{y}, the ordinary order - the proxy swaps it for ArcGIS.
   return `${origin}/api/map-tiles/${kind}/{z}/{x}/{y}`;
-}
-
-/**
- * Ask the server for one tile before the map is built, and remember which
- * way round worked. One 256-byte request at zoom 0, once per page.
- */
-async function pickTileMode(): Promise<void> {
-  if (typeof window === "undefined") return;
-  try {
-    const abort = new AbortController();
-    const timer = setTimeout(() => abort.abort(), 8000);
-    const res = await fetch(`${window.location.origin}/api/map-tiles/imagery/0/0/0`, {
-      signal: abort.signal,
-      cache: "no-store",
-    });
-    clearTimeout(timer);
-    TILE_MODE = res.ok ? "proxy" : "direct";
-    if (!res.ok) {
-      console.warn(
-        "[routemap] the server could not fetch a map tile (" +
-          res.status +
-          ") - using Esri directly, which needs this computer to reach arcgisonline.com"
-      );
-    }
-  } catch (err) {
-    TILE_MODE = "direct";
-    console.warn("[routemap] map tile proxy unreachable - using Esri directly:", err);
-  }
-  console.log("[routemap] basemap tiles via", TILE_MODE);
-}
-
-/** Which way the tiles are being fetched, for the on-screen diagnostic. */
-export function tileMode(): TileMode {
-  return TILE_MODE;
 }
 
 /** A raster-only style — no glyph or sprite server needed. */
