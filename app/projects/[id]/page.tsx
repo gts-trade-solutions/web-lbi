@@ -23,6 +23,7 @@ import {
 import { descriptionForCategory } from "../../../lib/observationTemplates";
 import { fetchPhotoBlob, loadCanvasSafeImage } from "../../../lib/authedImage";
 import { replacePhotoImage } from "../../../lib/replacePhoto";
+import { listWithNewPoint } from "../../../lib/insertPointLocally";
 import {
   buildStandardConclusionHtml,
   STANDARD_OBJECTIVE_DEFAULT,
@@ -343,8 +344,12 @@ function isVideoUrl(u?: string | null): boolean {
   return /\.(mp4|mov|m4v|webm|avi|mkv|3gp|ogv|qt)(\?|#|$)/i.test(String(u || ""));
 }
 
-async function uploadReportPhotos(projectId: string, reportId: string, files: File[]) {
-  if (!files.length) return;
+async function uploadReportPhotos(
+  projectId: string,
+  reportId: string,
+  files: File[]
+): Promise<ReportPhotoRow[]> {
+  if (!files.length) return [];
 
   // Videos are large — cap at 50 MB so the upload path stays reliable.
   const MAX_VIDEO_BYTES = 50 * 1024 * 1024;
@@ -429,6 +434,9 @@ async function uploadReportPhotos(projectId: string, reportId: string, files: Fi
     const sqlStatePart = data?.sqlState ? ` (sqlState ${data.sqlState})` : "";
     throw new Error(`${detail}${codePart}${sqlStatePart}`);
   }
+  // The API answers with this report's photos, already signed, so the
+  // caller can put them straight on the row without fetching anything.
+  return (Array.isArray(data?.photos) ? data.photos : []) as ReportPhotoRow[];
 }
 
 function vmFilterLabel(f: VMFilter) {
@@ -3045,9 +3053,10 @@ export default function ProjectReportsPage() {
       return insertReportAfter(afterId, payload);
     }
 
-    const authUser = await getAuthUserFromApi();
-    const userId = authUser.id;
-
+    // No /api/auth/me round trip here. The API authenticates this request
+    // and already falls back to the signed-in user for user_id and
+    // created_by, so asking the server who we are first bought nothing and
+    // cost a full round trip on every single point added.
     const nowIso = new Date().toISOString();
 
     // Parse the typed "lat, long" so the new report gets ITS OWN location
@@ -3067,7 +3076,6 @@ export default function ProjectReportsPage() {
           // every following row" branch and fills NOT NULL defaults
           // from the previous row.
           afterReportId: afterId,
-          user_id: userId,
           category: payload.category || "Report",
           description: payload.description || null,
           remarks_action: payload.remarksAction?.trim() || null,
@@ -3110,8 +3118,9 @@ export default function ProjectReportsPage() {
     });
 
     // ✅ Photos (optional)
+    let newPhotos: ReportPhotoRow[] = [];
     if (newId && payload.files?.length) {
-      await uploadReportPhotos(projectId, newId, payload.files);
+      newPhotos = await uploadReportPhotos(projectId, newId, payload.files);
     }
 
     // ✅ Manual points -> report_path_points (optional)
@@ -3119,8 +3128,33 @@ export default function ProjectReportsPage() {
       await insertManualPoints(newId, payload.pointsText);
     }
 
-    // refresh list
-    await fetchReports(q, sortDir, vmFilter);
+    // Put the new point straight into the list rather than downloading the
+    // whole project again.
+    //
+    // The refresh used to re-read every report in the project AND every
+    // photo of every one of them, each with a freshly signed S3 URL. On a
+    // 300-point survey that measured 552 KB, sent again for each point
+    // added, with the Add dialog held open until it arrived -- so the more
+    // points a survey had, the slower adding the next one got.
+    //
+    // The server shifted sort_order by +1 for every row that followed the
+    // one we inserted behind, so doing exactly that here leaves the two
+    // copies identical.
+    //
+    // Two cases still have to ask the server: a search or a difficulty
+    // filter means the list holds only matching rows and the new point may
+    // not be one of them, and a reply without a usable sort_order leaves
+    // nothing to position the row by.
+    const created = (ins?.report || null) as ReportRow | null;
+    const createdSort = Number(created?.sort_order);
+    const listIsFiltered = !!q.trim() || (vmFilter && vmFilter !== "all");
+
+    if (!created?.id || !Number.isFinite(createdSort) || listIsFiltered) {
+      await fetchReports(q, sortDir, vmFilter);
+    } else {
+      const row: ReportRow = { ...created, photos: newPhotos };
+      setReports((prev) => listWithNewPoint(prev, row, sortDir));
+    }
     setSelected({});
   };
 

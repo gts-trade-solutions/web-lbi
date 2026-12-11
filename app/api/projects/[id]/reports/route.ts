@@ -9,13 +9,25 @@ export const dynamic = "force-dynamic";
 type DbColumnRow = { Field?: string };
 type Ctx = { params: { id: string } };
 
+// The table layout is re-read on every list and every insert, but it only
+// changes when a migration runs. Holding it briefly takes a burst of added
+// points from one SHOW COLUMNS each (two, counting the fuller metadata
+// below) down to one a minute, while a migration is still picked up within
+// the minute without anyone restarting anything.
+const COLUMN_CACHE_MS = 60_000;
+const columnCache = new Map<string, { at: number; cols: Set<string> }>();
+
 async function getColumns(table: string) {
+  const hit = columnCache.get(table);
+  if (hit && Date.now() - hit.at < COLUMN_CACHE_MS) return hit.cols;
   const [rows] = await pool.query(`SHOW COLUMNS FROM ${table}`);
-  return new Set(
+  const cols = new Set(
     (Array.isArray(rows) ? rows : []).map((r) =>
       String((r as DbColumnRow).Field || "").toLowerCase()
     )
   );
+  columnCache.set(table, { at: Date.now(), cols });
+  return cols;
 }
 
 function has(cols: Set<string>, col: string) {
@@ -172,7 +184,12 @@ type ColumnMeta = {
   isAuto: boolean;
   type: string;
 };
+let reportMetaCache: { at: number; meta: ColumnMeta[] } | null = null;
+
 async function getReportColumnsMeta(): Promise<ColumnMeta[]> {
+  if (reportMetaCache && Date.now() - reportMetaCache.at < COLUMN_CACHE_MS) {
+    return reportMetaCache.meta;
+  }
   const [rows] = await pool.query("SHOW COLUMNS FROM reports");
   const out: ColumnMeta[] = [];
   for (const r of Array.isArray(rows) ? rows : []) {
@@ -194,6 +211,7 @@ async function getReportColumnsMeta(): Promise<ColumnMeta[]> {
       type: String(row.Type || "").toLowerCase(),
     });
   }
+  reportMetaCache = { at: Date.now(), meta: out };
   return out;
 }
 
