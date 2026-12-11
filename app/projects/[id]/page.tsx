@@ -7993,6 +7993,192 @@ function RouteSetupModal({
     // html, and the save reads conclusionRef.current.innerHTML directly.
     if (!conclusionTouched) setConclusionTouched(true);
   };
+  // ---- Tables in the Conclusion -------------------------------------
+  //
+  // The report's Conclusion often carries a small table - cargo length,
+  // width and payload with and against civil works. Until now the only
+  // way to get one was to paste it in from Word; there was no way to
+  // make one here, and no way to take one out again.
+  //
+  // execCommand has no table support in any browser, so these work on
+  // the box's own HTML. They deliberately do NOT write the result back
+  // into React state: the box renders from that state, so setting it
+  // mid-edit would replace the HTML under the cursor and throw the
+  // cursor to the top. Leaving the box captures the edit, and saving
+  // reads the box directly.
+
+  // Borders have to be on the TABLE tag as well as the cells: the Word
+  // converter decides whether to draw lines by looking for border="1"
+  // or a solid border in the markup.
+  const CONC_CELL_CSS = "border:1px solid #BFC6CF;padding:6px 8px;vertical-align:top";
+  const CONC_HEAD_CSS =
+    "border:1px solid #BFC6CF;padding:6px 8px;background:#F2F4F7;text-align:left";
+
+  /** The table cell the cursor is sitting in, if it is in one. */
+  const conclusionCellAt = (): HTMLTableCellElement | null => {
+    const el = conclusionRef.current;
+    if (!el) return null;
+    const sel = typeof window !== "undefined" ? window.getSelection() : null;
+    if (!sel || sel.rangeCount === 0) return null;
+    let node: Node | null = sel.getRangeAt(0).startContainer;
+    while (node && node !== el) {
+      const tag = (node as HTMLElement).tagName;
+      if (tag === "TD" || tag === "TH") return node as HTMLTableCellElement;
+      node = node.parentNode;
+    }
+    return null;
+  };
+
+  const conclusionTableAt = () => {
+    const el = conclusionRef.current;
+    const cell = conclusionCellAt();
+    if (!el || !cell) return null;
+    const row = cell.parentElement as HTMLTableRowElement | null;
+    const table = cell.closest("table") as HTMLTableElement | null;
+    // Only ever touch a table inside this box.
+    if (!row || !table || !el.contains(table)) return null;
+    return { cell, row, table };
+  };
+
+  const needCursorInTable = () => {
+    toast("Click inside the table first, then use this button.");
+  };
+
+  const afterTableEdit = () => {
+    conclusionRef.current?.focus();
+    if (!conclusionTouched) setConclusionTouched(true);
+  };
+
+  const insertConclusionTable = () => {
+    const el = conclusionRef.current;
+    if (!el) return;
+    el.focus();
+    const cols = 3;
+    const head = Array.from(
+      { length: cols },
+      (_, i) => `<th style="${CONC_HEAD_CSS}">Heading ${i + 1}</th>`
+    ).join("");
+    const blank =
+      "<tr>" +
+      Array.from({ length: cols }, () => `<td style="${CONC_CELL_CSS}"><br></td>`).join("") +
+      "</tr>";
+    const html =
+      `<table border="1" style="border-collapse:collapse;width:100%;margin:8px 0">` +
+      `<tbody><tr>${head}</tr>${blank}${blank}</tbody></table>` +
+      // Somewhere to carry on typing: a table at the very end of a
+      // contentEditable box leaves nowhere to put the cursor after it.
+      "<p><br></p>";
+    try {
+      document.execCommand("insertHTML", false, html);
+    } catch {
+      el.insertAdjacentHTML("beforeend", html);
+    }
+    if (!conclusionTouched) setConclusionTouched(true);
+  };
+
+  const conclusionAddRow = () => {
+    const t = conclusionTableAt();
+    if (!t) return needCursorInTable();
+    const tr = document.createElement("tr");
+    for (let i = 0; i < t.row.cells.length; i += 1) {
+      const td = document.createElement("td");
+      td.setAttribute("style", CONC_CELL_CSS);
+      td.innerHTML = "<br>";
+      tr.appendChild(td);
+    }
+    t.row.parentNode?.insertBefore(tr, t.row.nextSibling);
+    afterTableEdit();
+  };
+
+  const conclusionAddColumn = () => {
+    const t = conclusionTableAt();
+    if (!t) return needCursorInTable();
+    const at = t.cell.cellIndex;
+    Array.from(t.table.rows).forEach((r) => {
+      // A heading row keeps heading cells, so the new column gets a
+      // heading at the top and plain cells below it.
+      const isHead = !!r.cells[0] && r.cells[0].tagName === "TH";
+      const c = document.createElement(isHead ? "th" : "td");
+      c.setAttribute("style", isHead ? CONC_HEAD_CSS : CONC_CELL_CSS);
+      c.innerHTML = isHead ? "Heading" : "<br>";
+      r.insertBefore(c, r.cells[at + 1] || null);
+    });
+    afterTableEdit();
+  };
+
+  const conclusionDeleteRow = () => {
+    const t = conclusionTableAt();
+    if (!t) return needCursorInTable();
+    // Taking the last row away would leave an invisible empty table
+    // behind, which is worse than nothing.
+    if (t.table.rows.length <= 1) {
+      t.table.remove();
+      afterTableEdit();
+      return;
+    }
+    t.row.remove();
+    afterTableEdit();
+  };
+
+  const conclusionDeleteColumn = () => {
+    const t = conclusionTableAt();
+    if (!t) return needCursorInTable();
+    const at = t.cell.cellIndex;
+    if (t.row.cells.length <= 1) {
+      t.table.remove();
+      afterTableEdit();
+      return;
+    }
+    Array.from(t.table.rows).forEach((r) => {
+      if (r.cells[at]) r.deleteCell(at);
+    });
+    afterTableEdit();
+  };
+
+  const conclusionDeleteTable = async () => {
+    const t = conclusionTableAt();
+    if (!t) return needCursorInTable();
+    const ok = await confirmDialog("Remove this table from the Conclusion?", {
+      confirmText: "Remove table",
+    });
+    if (!ok) return;
+    t.table.remove();
+    afterTableEdit();
+  };
+
+  const CONCLUSION_TABLE_TOOLS: Array<{
+    label: string;
+    title: string;
+    run: () => void;
+    danger?: boolean;
+  }> = [
+    {
+      label: "\u229E Table",
+      title: "Put a table here (3 columns, with a heading row)",
+      run: insertConclusionTable,
+    },
+    { label: "+ Row", title: "Add a row below the one the cursor is in", run: conclusionAddRow },
+    { label: "+ Col", title: "Add a column to the right of the cursor", run: conclusionAddColumn },
+    {
+      label: "\u2212 Row",
+      title: "Delete the row the cursor is in",
+      run: conclusionDeleteRow,
+      danger: true,
+    },
+    {
+      label: "\u2212 Col",
+      title: "Delete the column the cursor is in",
+      run: conclusionDeleteColumn,
+      danger: true,
+    },
+    {
+      label: "\uD83D\uDDD1 Table",
+      title: "Remove the whole table the cursor is in",
+      run: conclusionDeleteTable,
+      danger: true,
+    },
+  ];
+
   // True once the user has typed in the Conclusion (or a saved one was loaded):
   // From→To changes then no longer overwrite it.
   const [conclusionTouched, setConclusionTouched] = useState(false);
@@ -9423,6 +9609,40 @@ function RouteSetupModal({
                   </button>
                 )
               )}
+              <span
+                style={{ width: 1, alignSelf: "stretch", background: "#E5E7EB", margin: "0 5px" }}
+              />
+              {/* Tables. execCommand cannot make one, so these act on the box's
+                  own HTML - see insertConclusionTable and the helpers with it. */}
+              {CONCLUSION_TABLE_TOOLS.map((t) => (
+                <button
+                  key={t.label}
+                  type="button"
+                  title={t.title}
+                  aria-label={t.title}
+                  // Same as the buttons above: keep the cursor where it is, or
+                  // the command has no cell to act on.
+                  onMouseDown={(e) => {
+                    e.preventDefault();
+                    t.run();
+                  }}
+                  style={{
+                    minWidth: 32,
+                    padding: "4px 8px",
+                    borderRadius: 8,
+                    border: "1px solid " + (t.danger ? "#FDA29B" : "#E5E7EB"),
+                    background: t.danger ? "#FEF3F2" : "#fff",
+                    color: t.danger ? "#B42318" : "#344054",
+                    fontSize: 13,
+                    fontWeight: 700,
+                    cursor: "pointer",
+                    lineHeight: 1.4,
+                    whiteSpace: "nowrap",
+                  }}
+                >
+                  {t.label}
+                </button>
+              ))}
               <span
                 style={{ width: 1, alignSelf: "stretch", background: "#E5E7EB", margin: "0 5px" }}
               />
