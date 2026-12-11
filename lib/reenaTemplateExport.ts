@@ -8688,17 +8688,22 @@ export async function generateReenaDocx(options: ExportOptions): Promise<ExportR
               `</a:graphic>` +
             `</wp:inline>` +
           `</w:drawing>`;
-        const photoCell = (rId: string, dpId: number, cellPct: string, cx: number, cy: number) =>
+        // Widths in TWIPS, not percentages. LibreOffice - which makes the
+        // PDF - reads a percentage width against a total it works out for
+        // itself, and with the table set to auto-fit (below) it decided the
+        // column was narrower than the picture and cut the overhang off.
+        // Absolute numbers that match the grid leave nothing to work out.
+        const photoCell = (rId: string, dpId: number, cellDxa: number, cx: number, cy: number) =>
           `<w:tc>` +
-            `<w:tcPr><w:tcW w:w="${cellPct}" w:type="pct"/>${NO_BORDER}${ZERO_TC_MAR}<w:vAlign w:val="center"/></w:tcPr>` +
+            `<w:tcPr><w:tcW w:w="${cellDxa}" w:type="dxa"/>${NO_BORDER}${ZERO_TC_MAR}<w:vAlign w:val="center"/></w:tcPr>` +
             `<w:p><w:pPr><w:jc w:val="center"/><w:spacing w:before="40" w:after="40"/><w:keepNext/><w:keepLines/></w:pPr>` +
               (rId ? `<w:r>${drawing(rId, dpId, cx, cy)}</w:r>` : "") +
             `</w:p>` +
           `</w:tc>`;
-        const tableWrap = (gridCols: string, rowXml: string) =>
+        const tableWrap = (gridCols: string, rowXml: string, totalDxa: number) =>
           `<w:tbl>` +
             `<w:tblPr>` +
-              `<w:tblW w:w="5000" w:type="pct"/>` +
+              `<w:tblW w:w="${totalDxa}" w:type="dxa"/>` +
               `<w:tblInd w:w="0" w:type="dxa"/>` +
               `<w:tblBorders>` +
                 `<w:top w:val="none" w:sz="0" w:space="0" w:color="auto"/>` +
@@ -8708,6 +8713,15 @@ export async function generateReenaDocx(options: ExportOptions): Promise<ExportR
                 `<w:insideH w:val="none" w:sz="0" w:space="0" w:color="auto"/>` +
                 `<w:insideV w:val="none" w:sz="0" w:space="0" w:color="auto"/>` +
               `</w:tblBorders>` +
+              // THE one that was missing. Without it a table is auto-fit:
+              // the renderer sizes the columns from the content instead of
+              // from the widths given, and LibreOffice then trimmed the
+              // picture to the column it had chosen. The point table on the
+              // same page carries this and converts correctly - the photo
+              // grid did not, which is why only the photos were cut.
+              // OOXML order inside tblPr: tblW -> tblInd -> tblBorders ->
+              // tblLayout -> tblCellMar.
+              `<w:tblLayout w:type="fixed"/>` +
               `<w:tblCellMar>` +
                 `<w:top w:w="0" w:type="dxa"/>` +
                 `<w:left w:w="0" w:type="dxa"/>` +
@@ -8724,13 +8738,15 @@ export async function generateReenaDocx(options: ExportOptions): Promise<ExportR
         const pairTable = (a: string, b: string, base: number, cx = PAIR_CX, cy = PAIR_CY) =>
           tableWrap(
             `<w:gridCol w:w="${PAIR_COL_DXA}"/><w:gridCol w:w="${PAIR_COL_DXA}"/>`,
-            photoCell(a, base, "2500", cx, cy) +
-              photoCell(b || "", base + 1, "2500", cx, cy)
+            photoCell(a, base, PAIR_COL_DXA, cx, cy) +
+              photoCell(b || "", base + 1, PAIR_COL_DXA, cx, cy),
+            PAIR_COL_DXA * 2
           );
         const loneTable = (a: string, base: number) =>
           tableWrap(
             `<w:gridCol w:w="${PHOTO_CONTENT_DXA}"/>`,
-            photoCell(a, base, "5000", LONE_CX, LONE_CY)
+            photoCell(a, base, PHOTO_CONTENT_DXA, LONE_CX, LONE_CY),
+            PHOTO_CONTENT_DXA
           );
         // Paginate the point's photos TWO PER PAGE: first pair under the table
         // (shrunk to firstPairHIn when the table is tall), each further pair
