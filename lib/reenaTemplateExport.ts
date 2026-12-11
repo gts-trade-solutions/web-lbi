@@ -11,6 +11,7 @@ import { composeObservation } from "./observationTemplates";
 import { formatNeLat, formatNeLon } from "./coordFormat";
 import { getCategoryDisplayName, normalizeCategory, type StageSummaryRow } from "./categoryDisplay";
 import { STANDARD_HINDRANCE_ROWS, STANDARD_HINDRANCE_CONSIDERATIONS, buildStandardConclusionHtml } from "./standardReportText";
+import { findPhotoEdgeTrim } from "./photoEdgeTrim";
 
 // docxtemplater-image-module-free has no TypeScript types shipped.
 // eslint-disable-next-line @typescript-eslint/no-var-requires
@@ -896,7 +897,15 @@ async function optimizeDocxImage(
       // default 1120×720 q72 stays crisp at print size, while very large
       // reports drop to a smaller size so a several-thousand-photo file stays
       // openable and memory stays bounded.
-      optimized = await sharp(input)
+      // Cut off a neighbouring picture's edge, when this photo caught one.
+      // Some photos were cut out of a screenshot of a page that held two
+      // pictures side by side, and arrived carrying a thin slice of the
+      // next one; in the report that slice prints as a stray line down the
+      // edge of the photo. null -- nothing to cut -- is the normal case.
+      const edgeTrim =
+        type === "observation" ? await findPhotoEdgeTrim(sharp, input, key) : null;
+
+      let photoPipe = sharp(input)
         .rotate()
         // Preserve the source photo's colour profile. Phone cameras (iPhone and
         // most modern Android) shoot in the WIDE "Display P3" colour space with
@@ -906,7 +915,15 @@ async function optimizeDocxImage(
         // profile lets Word colour-manage the image and show the true colours.
         // keepIccProfile keeps ONLY the colour profile (not EXIF orientation),
         // so it never fights the .rotate() auto-orient above.
-        .keepIccProfile()
+        .keepIccProfile();
+
+      // The box was measured on the UPRIGHT photo, and .rotate() above has
+      // already turned this pipeline upright, so the coordinates line up.
+      // Cropping here rather than in a pass of its own means the photo is
+      // encoded exactly once, losing no quality and keeping its profile.
+      if (edgeTrim) photoPipe = photoPipe.extract(edgeTrim);
+
+      optimized = await photoPipe
         .resize({
           width: OBS_PHOTO_TARGET.width,
           height: OBS_PHOTO_TARGET.height,
