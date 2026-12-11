@@ -8383,12 +8383,54 @@ export async function generateReenaDocx(options: ExportOptions): Promise<ExportR
         // matching the reference PDF: the first pair sits under the observation
         // table on its page, and every further pair starts a fresh page. An odd
         // final photo renders larger and centred, alone on its own page.
-        const pairWpx = Math.round(6.6 * 96); // ~6.6" wide so two + the gap fit
-        const pairHpx = Math.round((6.6 / GRID_ASPECT) * 96);
+        // ---- HOW WIDE THE PAGE ACTUALLY IS -------------------------------
+        //
+        // The columns of the photo grid were fixed at 4680 twips each, 9360
+        // for the pair - 6.5in, the text width of an A4 PORTRAIT page. This
+        // report is A3 LANDSCAPE with 15.8in of it. The photos are drawn
+        // 6.6in and 9.0in wide, so each one was WIDER than the column it sat
+        // in.
+        //
+        // Word never showed it: the table also carries w:tblW at 100%, and
+        // Word rebuilds the columns from that and from the cell widths. The
+        // PDF is made by LibreOffice, which keeps to the grid it is given,
+        // so the picture overflowed its column and the page cut off what
+        // would not fit - the right-hand photo of a pair losing its right
+        // edge. It only ever showed on points with two or more photos,
+        // which is why it came and went.
+        //
+        // Measured off the section properties, the same way the point table
+        // is (see CONTENT_DXA above), so the grid, the cells and the picture
+        // all describe the same page.
+        const photoPgSz = /<w:pgSz\b[^>]*w:w="(\d+)"/.exec(xml);
+        const photoPgMarXml = (/<w:pgMar\b[^>]*\/>/.exec(xml) || [""])[0];
+        const photoMar = (re: RegExp, fallback: number): number => {
+          const m = re.exec(photoPgMarXml);
+          return m ? Number(m[1]) : fallback;
+        };
+        const PHOTO_CONTENT_DXA = Math.max(
+          8000,
+          (photoPgSz ? Number(photoPgSz[1]) : 23811) -
+            photoMar(/w:left="(\d+)"/, 520) -
+            photoMar(/w:right="(\d+)"/, 520)
+        );
+        const PAIR_COL_DXA = Math.floor(PHOTO_CONTENT_DXA / 2);
+        const DXA_PER_IN = 1440;
+        // ZERO_TC_MAR leaves 60 twips of padding each side of a cell.
+        const CELL_PAD_DXA = 120;
+        const PAIR_MAX_W_IN = (PAIR_COL_DXA - CELL_PAD_DXA) / DXA_PER_IN;
+        const LONE_MAX_W_IN = (PHOTO_CONTENT_DXA - CELL_PAD_DXA) / DXA_PER_IN;
+
+        // The sizes the report is designed around, never wider than the
+        // column holding them.
+        const pairWIn = Math.min(6.6, PAIR_MAX_W_IN);
+        const loneWIn = Math.min(9.0, LONE_MAX_W_IN);
+        const pairWpx = Math.round(pairWIn * 96);
+        const pairHpx = Math.round((pairWIn / GRID_ASPECT) * 96);
         const PAIR_CX = pairWpx * PX_TO_EMU;
         const PAIR_CY = pairHpx * PX_TO_EMU;
-        const loneWpx = Math.round(9.0 * 96); // a single leftover photo renders big
-        const loneHpx = Math.round((9.0 / GRID_ASPECT) * 96);
+        const loneWpx = Math.round(loneWIn * 96); // a single leftover photo renders big
+        const loneHpx = Math.round((loneWIn / GRID_ASPECT) * 96);
         const LONE_CX = loneWpx * PX_TO_EMU;
         const LONE_CY = loneHpx * PX_TO_EMU;
 
@@ -8681,13 +8723,13 @@ export async function generateReenaDocx(options: ExportOptions): Promise<ExportR
         // smaller size so it fits under a tall observation table.
         const pairTable = (a: string, b: string, base: number, cx = PAIR_CX, cy = PAIR_CY) =>
           tableWrap(
-            `<w:gridCol w:w="4680"/><w:gridCol w:w="4680"/>`,
+            `<w:gridCol w:w="${PAIR_COL_DXA}"/><w:gridCol w:w="${PAIR_COL_DXA}"/>`,
             photoCell(a, base, "2500", cx, cy) +
               photoCell(b || "", base + 1, "2500", cx, cy)
           );
         const loneTable = (a: string, base: number) =>
           tableWrap(
-            `<w:gridCol w:w="9360"/>`,
+            `<w:gridCol w:w="${PHOTO_CONTENT_DXA}"/>`,
             photoCell(a, base, "5000", LONE_CX, LONE_CY)
           );
         // Paginate the point's photos TWO PER PAGE: first pair under the table
@@ -8705,7 +8747,7 @@ export async function generateReenaDocx(options: ExportOptions): Promise<ExportR
             if (page > 0) out += PHOTO_PAGE_BREAK; // every pair after the first → new page
             const scaled = page === 0 && firstPairHIn !== null;
             const cx = scaled
-              ? Math.round(Math.min(6.6, firstPairHIn! * GRID_ASPECT) * 96) * PX_TO_EMU
+              ? Math.round(Math.min(pairWIn, firstPairHIn! * GRID_ASPECT) * 96) * PX_TO_EMU
               : PAIR_CX;
             const cy = scaled ? Math.round(firstPairHIn! * 96) * PX_TO_EMU : PAIR_CY;
             out +=
