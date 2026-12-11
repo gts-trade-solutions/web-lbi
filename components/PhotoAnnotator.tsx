@@ -287,6 +287,11 @@ export default function PhotoAnnotator({
   const [hadDrawing, setHadDrawing] = useState(false);
   const [redoStack, setRedoStack] = useState<Stroke[]>([]);
   const [saving, setSaving] = useState(false);
+  // Whether the canvas has the real, proxied picture yet. Until it does,
+  // the browser's already-cached copy is shown underneath instead.
+  const [baseReady, setBaseReady] = useState(false);
+  // The canvas's displayed box, so that preview can sit exactly over it.
+  const [box, setBox] = useState<{ w: number; h: number } | null>(null);
   const [textDraft, setTextDraft] = useState<TextDraft | null>(null);
   const [selectedIdx, setSelectedIdx] = useState<number | null>(null);
 
@@ -333,8 +338,11 @@ export default function PhotoAnnotator({
     const maxW = Math.max(260, window.innerWidth - 24);
     const maxH = Math.max(260, window.innerHeight - 220);
     const scale = Math.min(maxW / w, maxH / h, 1);
-    canvas.style.width = `${Math.round(w * scale)}px`;
-    canvas.style.height = `${Math.round(h * scale)}px`;
+    const dw = Math.round(w * scale);
+    const dh = Math.round(h * scale);
+    canvas.style.width = `${dw}px`;
+    canvas.style.height = `${dh}px`;
+    setBox((b) => (b && b.w === dw && b.h === dh ? b : { w: dw, h: dh }));
   }, []);
 
   useEffect(() => {
@@ -692,6 +700,8 @@ export default function PhotoAnnotator({
   // canvas stays exportable.
   useEffect(() => {
     if (!photoUrl) return;
+    // A different photo means the canvas no longer holds the right picture.
+    setBaseReady(false);
     let cancelled = false;
     let revoke = () => {};
 
@@ -700,6 +710,7 @@ export default function PhotoAnnotator({
       img.onload = () => {
         if (cancelled) return;
         baseImgRef.current = img;
+        setBaseReady(true);
         const w = img.naturalWidth || 1200;
         const h = img.naturalHeight || 800;
         const canvas = canvasRef.current;
@@ -1366,6 +1377,21 @@ export default function PhotoAnnotator({
     if (!canvas || saving) return;
     setSaving(true);
     try {
+      // What is on screen may still be the browser's cached copy while the
+      // canvas's own full-resolution one is in flight. Flattening now would
+      // put the drawing on an empty canvas and lose the photo, so wait for
+      // it rather than ruin the work -- and say so plainly if it never
+      // arrives.
+      if (!baseImgRef.current) {
+        const until = Date.now() + 20000;
+        while (!baseImgRef.current && Date.now() < until) {
+          await new Promise((r) => setTimeout(r, 120));
+        }
+        if (!baseImgRef.current) {
+          throw new Error("The photo is still loading. Give it a moment, then press Save again.");
+        }
+      }
+
       // Strokes to persist + flatten. A pending text draft is applied here so an
       // EDIT replaces the old text instead of drawing on top of it, and no
       // selection box leaks into the saved image.
@@ -1415,6 +1441,52 @@ export default function PhotoAnnotator({
         </div>
 
         <div style={S.imgWrap} ref={imgWrapRef}>
+          {/* The picture, on screen straight away.
+
+              The canvas itself can only take its pixels from
+              /api/image-proxy: a photo fetched straight from S3 taints it
+              and Save would fail. That is a multi-megabyte original coming
+              down two hops (most of these photos are 4096x3072), which is
+              why the dialog used to sit on an empty dark box for seconds.
+
+              The grid has ALREADY loaded this exact URL, so the browser has
+              it cached and this <img> paints at once. It is never drawn
+              onto the canvas, so nothing is tainted -- the canvas is
+              transparent and simply sits on top, covering this the moment
+              it has the real pixels. */}
+          {!baseReady ? (
+            <img
+              src={photoUrl}
+              alt=""
+              draggable={false}
+              onLoad={(e) => {
+                // The same file the canvas is waiting for, so its size is
+                // the size the canvas needs. Setting it now means anything
+                // drawn during the wait lands in the right place, instead
+                // of on the browser's default 300x150 box.
+                const el = e.currentTarget;
+                const canvas = canvasRef.current;
+                if (canvas && !baseImgRef.current && el.naturalWidth) {
+                  canvas.width = el.naturalWidth;
+                  canvas.height = el.naturalHeight;
+                  fitCanvas();
+                }
+              }}
+              style={{
+                position: "absolute",
+                left: "50%",
+                top: "50%",
+                transform: "translate(-50%, -50%)",
+                width: box ? box.w : undefined,
+                height: box ? box.h : undefined,
+                maxWidth: "100%",
+                maxHeight: "100%",
+                objectFit: "contain",
+                borderRadius: 8,
+                pointerEvents: "none",
+              }}
+            />
+          ) : null}
           <canvas
             ref={canvasRef}
             style={S.canvas}
@@ -1734,7 +1806,7 @@ const S: Record<string, React.CSSProperties> = {
   head: { display: "flex", alignItems: "center", justifyContent: "space-between", color: "#0f172a", flexShrink: 0 },
   close: { width: 38, height: 38, borderRadius: 8, border: "1px solid #e2e8f0", background: "#f8fafc", cursor: "pointer", fontSize: 16, color: "#0f172a" },
   imgWrap: { position: "relative", alignSelf: "center", lineHeight: 0, flex: 1, display: "flex", alignItems: "center", justifyContent: "center", minHeight: 0, overflow: "hidden" },
-  canvas: { touchAction: "none", cursor: "crosshair", borderRadius: 8, display: "block", background: "#0b1220", flexShrink: 0 },
+  canvas: { touchAction: "none", cursor: "crosshair", borderRadius: 8, display: "block", background: "transparent", flexShrink: 0 },
   tools: { display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap", flexShrink: 0, maxHeight: "30vh", overflowY: "auto" },
   toolBtn: { minWidth: 48, height: 48, padding: "2px 6px", borderRadius: 10, border: "1px solid #d7dbe0", background: "#fff", cursor: "pointer", color: "#0f172a", display: "inline-flex", flexDirection: "column", alignItems: "center", justifyContent: "center", gap: 1 },
   toolLabel: { fontSize: 9, fontWeight: 800, lineHeight: 1, color: "inherit" },
