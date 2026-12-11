@@ -90,7 +90,12 @@ const overlay: React.CSSProperties = {
   display: "flex",
   alignItems: "center",
   justifyContent: "center",
-  zIndex: 100001,
+  // The very top of the stack. This is the app's replacement for
+  // window.confirm, so it has to be visible over any overlay a page puts
+  // up - the route map's photo viewer in particular, which fills the
+  // screen. Below that viewer the dialog was invisible while still
+  // holding the action open, so nothing appeared to happen.
+  zIndex: 2147483647,
   padding: 16,
 };
 const card: React.CSSProperties = {

@@ -6,6 +6,8 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 // route map has every tool (curve arrow, measure, redo, dashed and filled
 // shapes) and can be re-opened and edited later.
 import PhotoAnnotator from "../../../../components/PhotoAnnotator";
+import { toast } from "../../../../components/Toast";
+import { confirmDialog } from "../../../../components/ConfirmDialog";
 
 // The map runs on MapLibre GL with keyless raster tiles. Google rejected
 // the key on the live host, and a survey map that shows nothing until a
@@ -126,6 +128,15 @@ import {
   SpellCheckButton,
   SpellCheckFindings,
 } from "../../../../components/SpellCheck";
+
+// This screen stacks three full-screen layers, and they used to share the
+// highest z-index a browser accepts. That left no room above them for the
+// app's own confirm dialog and toasts, which then opened BEHIND the photo
+// viewer: the question was never seen, while the delete sat waiting for an
+// answer. They now sit just below the dialogs, in the same order as before.
+const Z_LIGHTBOX = 2147483000;
+const Z_EDIT = 2147483100;
+const Z_ANNOTATE = 2147483200;
 
 function authHeaders(): Record<string, string> {
   const token =
@@ -910,7 +921,7 @@ export default function RouteMapPage() {
         setLbIndex(at >= 0 ? at : rows.length - 1);
       }
     } catch (err) {
-      alert((err as { message?: string })?.message || "Failed to add the video.");
+      toast((err as { message?: string })?.message || "Failed to add the video.");
     } finally {
       setUploadingMedia(false);
     }
@@ -927,11 +938,16 @@ export default function RouteMapPage() {
     if (!lightbox || deletingMedia) return;
     const photoId = lbPhotoIds[lbIndex] || "";
     if (!photoId) {
-      alert("This photo cannot be deleted - reopen the point and try again.");
+      toast("This photo cannot be deleted - reopen the point and try again.");
       return;
     }
     const what = isVideoUrl(lbPhotos[lbIndex] || "") ? "video" : "photo";
-    if (!window.confirm(`Delete this ${what} from the point? This cannot be undone.`)) return;
+    const sure = await confirmDialog(
+      `This ${what} will be removed from the point for good. It will go from the` +
+        ` points list, the Word report and any share link already sent.`,
+      { title: `Delete this ${what}?`, confirmText: `Delete ${what}`, danger: true }
+    );
+    if (!sure) return;
     setDeletingMedia(true);
     try {
       const res = await fetch(
@@ -954,7 +970,7 @@ export default function RouteMapPage() {
       // Stay on the same position, and step back when the last one went.
       setLbIndex((i) => Math.min(i, rows.length - 1));
     } catch (err) {
-      alert((err as { message?: string })?.message || "Could not delete it.");
+      toast((err as { message?: string })?.message || "Could not delete it.");
     } finally {
       setDeletingMedia(false);
     }
@@ -1906,7 +1922,7 @@ export default function RouteMapPage() {
                       onClick={() => {
                         const photoId = lbPhotoIds[lbIndex] || "";
                         if (!photoId) {
-                          alert("This photo cannot be edited — reopen the point and try again.");
+                          toast("This photo cannot be edited \u2014 reopen the point and try again.");
                           return;
                         }
                         setAnnotate({ url: curUrl, reportId: lightbox.reportId, photoId });
@@ -1990,7 +2006,7 @@ export default function RouteMapPage() {
         // Above the lightbox (which sits at the maximum z-index), so Edit
         // opened from the photo view is not hidden behind it.
         <div
-          style={{ ...styles.modalOverlay, zIndex: 2147483647 }}
+          style={{ ...styles.modalOverlay, zIndex: Z_EDIT }}
           onClick={() => (editBusy ? null : setEdit(null))}
         >
           <div
@@ -2100,7 +2116,7 @@ export default function RouteMapPage() {
           // Above the photo lightbox it is opened from, which sits at the
           // maximum z-index; at the component's default it opened behind
           // the photo and nothing appeared to happen.
-          zIndex={2147483647}
+          zIndex={Z_ANNOTATE}
           onClose={() => setAnnotate(null)}
           onSaved={async () => {
             const reportId = annotate.reportId;
@@ -3107,7 +3123,7 @@ const styles: Record<string, React.CSSProperties> = {
     display: "flex",
     alignItems: "center",
     justifyContent: "center",
-    zIndex: 2147483647,
+    zIndex: Z_LIGHTBOX,
     cursor: "zoom-out",
   },
   lightboxCard: {

@@ -93,7 +93,9 @@ const wrap: React.CSSProperties = {
   position: "fixed",
   top: 16,
   right: 16,
-  zIndex: 100000,
+  // Just under the confirm dialog, above every page overlay - see the
+  // note on ConfirmDialog's overlay.
+  zIndex: 2147483646,
   display: "flex",
   flexDirection: "column",
   gap: 10,
