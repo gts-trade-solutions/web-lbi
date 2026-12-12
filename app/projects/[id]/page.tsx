@@ -2529,7 +2529,9 @@ export default function ProjectReportsPage() {
   };
 
   // ✅ open insert modal after a row (between rows)
-  const openInsertModal = (afterReportId: string) => {
+  // afterReportId is null for the FIRST point of an empty project: there is
+  // no row to put it after.
+  const openInsertModal = (afterReportId: string | null) => {
     // Spec-mandated click log. If this never fires, the button's
     // onClick wiring is broken.
     console.log("[ADD REPORT CLICK]", {
@@ -3019,13 +3021,19 @@ export default function ProjectReportsPage() {
     });
   }
 
-  const insertReportAfter = async (afterId: string, payload: { category: string; description: string; remarksAction: string; difficulty: VehicleMovement; files: File[]; pointsText?: string; latlong?: string }) => {
+  const insertReportAfter = async (afterId: string | null, payload: { category: string; description: string; remarksAction: string; difficulty: VehicleMovement; files: File[]; pointsText?: string; latlong?: string }) => {
     if (!projectId) return;
+
+    // The very first point of a project has nothing to go after. The API's
+    // "insert after" branch needs a previous row both to shift the numbering
+    // and to copy its NOT NULL defaults from, so an empty project asks for
+    // number 1 outright and lets the API fill the rest in.
+    const isFirstPoint = !afterId;
 
     // make sure we have latest list order in memory
     const list = filteredSortedReports;
-    const idx = list.findIndex((x) => x.id === afterId);
-    if (idx === -1) throw new Error("Insert position not found.");
+    const idx = isFirstPoint ? -1 : list.findIndex((x) => x.id === afterId);
+    if (!isFirstPoint && idx === -1) throw new Error("Insert position not found.");
 
     // The SERVER places the new row: it shifts every row after this one
     // up by one and takes the freed number, in a single statement.
@@ -3036,21 +3044,23 @@ export default function ProjectReportsPage() {
     // renumbered the WHOLE project before adding anything. On a 450-point
     // survey that was hundreds of requests; anyone who gave up waiting and
     // refreshed found their point had never been created.
-    const after = list[idx];
+    if (!isFirstPoint) {
+      const after = list[idx];
 
-    // A row with no sort_order at all (older data) still has to be spaced
-    // out first, or the server has nothing to insert after. Note the
-    // explicit null check: Number(null) is 0, which IS finite, so testing
-    // the converted value alone would let an unordered row through and the
-    // new point would land at the top of the list instead.
-    if (
-      after.sort_order === null ||
-      after.sort_order === undefined ||
-      !Number.isFinite(Number(after.sort_order))
-    ) {
-      await renumberSortOrders();
-      await fetchReports(q, sortDir, vmFilter);
-      return insertReportAfter(afterId, payload);
+      // A row with no sort_order at all (older data) still has to be spaced
+      // out first, or the server has nothing to insert after. Note the
+      // explicit null check: Number(null) is 0, which IS finite, so testing
+      // the converted value alone would let an unordered row through and the
+      // new point would land at the top of the list instead.
+      if (
+        after.sort_order === null ||
+        after.sort_order === undefined ||
+        !Number.isFinite(Number(after.sort_order))
+      ) {
+        await renumberSortOrders();
+        await fetchReports(q, sortDir, vmFilter);
+        return insertReportAfter(afterId, payload);
+      }
     }
 
     // No /api/auth/me round trip here. The API authenticates this request
@@ -3074,16 +3084,17 @@ export default function ProjectReportsPage() {
         body: JSON.stringify({
           // afterReportId triggers the API's "shift sort_order +1 for
           // every following row" branch and fills NOT NULL defaults
-          // from the previous row.
-          afterReportId: afterId,
+          // from the previous row. The first point of a project has no
+          // such row, so it asks for number 1 directly instead.
+          ...(isFirstPoint ? { sort_order: 1 } : { afterReportId: afterId }),
           category: payload.category || "Report",
           description: payload.description || null,
           remarks_action: payload.remarksAction?.trim() || null,
           difficulty: payload.difficulty ? payload.difficulty : "green",
           created_at: nowIso,
-          // No sort_order on purpose: sending one makes the API use it
-          // verbatim and skip the shift, which is what forced the
-          // renumber-the-whole-project path above.
+          // No sort_order here when there IS a row to go after: sending one
+          // makes the API use it verbatim and skip the shift, which is what
+          // forced the renumber-the-whole-project path above.
           ...coordFields,
         }),
       });
@@ -3162,9 +3173,13 @@ export default function ProjectReportsPage() {
     <div style={styles.containerFluid}>
       <div style={styles.pageInner}>
         {/* ✅ INSERT REPORT MODAL */}
-        {insertOpen && projectId && insertAfterId && (
+        {insertOpen && projectId && (
           <InsertReportModal
-            afterIndex={filteredSortedReports.findIndex((x) => x.id === insertAfterId) + 1}
+            afterIndex={
+              insertAfterId
+                ? filteredSortedReports.findIndex((x) => x.id === insertAfterId) + 1
+                : 0
+            }
             onClose={() => setInsertOpen(false)}
             onCreate={async (p) => {
               try {
@@ -4737,10 +4752,32 @@ export default function ProjectReportsPage() {
           <div style={styles.stateCard}>{loadError}</div>
         ) : filteredSortedReports.length === 0 ? (
           <div style={styles.stateCard}>
-            <div style={{ fontWeight: 900, color: "#101828" }}>No reports found</div>
-            <div style={{ marginTop: 6, color: "#667085", fontWeight: 700 }}>
-              Try a different search keyword or filter.
-            </div>
+            {q.trim() || vmFilter !== "all" ? (
+              <>
+                <div style={{ fontWeight: 900, color: "#101828" }}>No reports found</div>
+                <div style={{ marginTop: 6, color: "#667085", fontWeight: 700 }}>
+                  Try a different search keyword or filter.
+                </div>
+              </>
+            ) : (
+              // Nothing is hidden by a search or a filter -- the project is
+              // genuinely empty. Every other way of adding a point hangs off
+              // an existing row's insert button, so without this there is no
+              // way to create the first one.
+              <>
+                <div style={{ fontWeight: 900, color: "#101828" }}>No points yet</div>
+                <div style={{ marginTop: 6, color: "#667085", fontWeight: 700 }}>
+                  This project is empty. Add the first point to start the survey.
+                </div>
+                <button
+                  type="button"
+                  style={{ ...styles.btnPrimary, marginTop: 14 }}
+                  onClick={() => openInsertModal(null)}
+                >
+                  ➕ Add the first point
+                </button>
+              </>
+            )}
           </div>
         ) : (
           <div style={styles.tableCard}>
@@ -5830,7 +5867,9 @@ function InsertReportModal({
         aria-modal="true"
         aria-label="Insert report"
       >
-        <div style={styles.modalTitle}>Add Report (insert after #{afterIndex})</div>
+        <div style={styles.modalTitle}>
+          {afterIndex > 0 ? `Add Report (insert after #${afterIndex})` : "Add the first point"}
+        </div>
         <div style={styles.modalHint}>
           This will create a new report and place it immediately after the selected row.
         </div>
