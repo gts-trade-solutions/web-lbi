@@ -3413,11 +3413,17 @@ export default function ProjectReportsPage() {
                         src={viewingOriginal && originalUrl ? originalUrl : (cur.url as string)}
                         alt={cur.file_name || "Report photo"}
                         style={{
-                          width: "100%",
+                          // Hug the picture instead of filling a fixed box.
+                          // A photo narrower than the panel used to leave the
+                          // dark panel showing down both sides, which reads as
+                          // black bars burnt into the photo - they never were.
+                          display: "block",
+                          margin: "0 auto",
+                          width: "auto",
+                          maxWidth: "100%",
                           maxHeight: "70vh",
                           objectFit: "contain",
                           borderRadius: 12,
-                          background: "#0B1220",
                         }}
                       />
                     )
