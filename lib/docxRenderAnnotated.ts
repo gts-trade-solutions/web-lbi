@@ -201,6 +201,38 @@ export async function renderAnnotatedPhotos(buffer: Buffer): Promise<Map<string,
       return out; // conversion failed wholesale → fall back
     }
 
+    // How much detail each source photo actually holds. Rasterising at a flat
+    // 150dpi threw most of it away: a photo shown 6in wide came out ~900px
+    // however large the camera original inside the .docx was, and that original
+    // is not kept. Ask instead for the resolution the source can fill - never
+    // more, so nothing is invented, never less than before, and capped so the
+    // page raster stays modest on a shared server.
+    const BASE_DPI = 150;
+    const MAX_DPI = 300;
+    const dpis: number[] = [];
+    {
+      let srcZip: PizZip | null = null;
+      try {
+        srcZip = new PizZip(buffer);
+      } catch {
+        srcZip = null;
+      }
+      for (const t of targets) {
+        let dpi = BASE_DPI;
+        try {
+          const bytes = srcZip?.file(t.zipPath)?.asNodeBuffer();
+          const px = bytes ? Number((await sharp(bytes).metadata()).width || 0) : 0;
+          const inches = t.pageWidthTwips / 1440;
+          if (px > 0 && inches > 0) {
+            dpi = Math.min(MAX_DPI, Math.max(BASE_DPI, Math.round(px / inches)));
+          }
+        } catch {
+          /* unreadable source → the resolution it has always used */
+        }
+        dpis.push(dpi);
+      }
+    }
+
     for (let idx = 0; idx < targets.length; idx++) {
       if (!miniPaths[idx]) continue;
       const pdf = path.join(tmp, `m${idx}.pdf`);
@@ -215,7 +247,7 @@ export async function renderAnnotatedPhotos(buffer: Buffer): Promise<Map<string,
               "-dNOPAUSE",
               "-dBATCH",
               "-sDEVICE=png16m",
-              "-r150",
+              `-r${dpis[idx] || BASE_DPI}`,
               "-dFirstPage=1",
               "-dLastPage=1",
               `-sOutputFile=${rawPng}`,
