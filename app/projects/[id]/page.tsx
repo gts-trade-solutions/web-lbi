@@ -1234,6 +1234,7 @@ export default function ProjectReportsPage() {
       findOverlongPoints(
         pointsForExport.map((r, idx) => ({
           point: idx + 1,
+          id: r.id,
           km: rowKmText(r),
           location: rowLocation(r),
           // The export prints composeObservation(description, category), so a
@@ -4320,8 +4321,32 @@ export default function ProjectReportsPage() {
                   </div>
                   <ul style={{ margin: "6px 0 0", paddingLeft: 18 }}>
                     {longTextPoints.slice(0, 8).map((p) => (
-                      <li key={p.point}>
-                        <b>Point #{p.point}</b>
+                      <li key={p.id || p.point}>
+                        <button
+                          type="button"
+                          title="Open this point and shorten its text"
+                          onClick={() => {
+                            const row = pointsForExport.find((r) => r.id === p.id);
+                            if (!row) return;
+                            // Leave the Export dialog and open the point. The
+                            // warning is a useMemo over the reports, so saving
+                            // re-measures it before the next export.
+                            setExportModalOpen(false);
+                            openEditReport(row);
+                          }}
+                          style={{
+                            background: "none",
+                            border: 0,
+                            padding: 0,
+                            font: "inherit",
+                            fontWeight: 900,
+                            color: "#1D4ED8",
+                            textDecoration: "underline",
+                            cursor: "pointer",
+                          }}
+                        >
+                          Point #{p.point}
+                        </button>
                         {p.km ? ` (KM ${p.km})` : ""} —{" "}
                         {p.longest === "remarks"
                           ? "REMARKS"

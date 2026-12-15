@@ -90,6 +90,8 @@ function cellHeightIn(text: string, colWidthIn: number, scale: number): number {
 export type PointTextInput = {
   /** 1-based position of the point IN THE FILE THAT IS ABOUT TO BE EXPORTED. */
   point: number;
+  /** The report's own id, so the warning can open that point for editing. */
+  id?: string | null;
   km?: string | null;
   location?: string | null;
   observation?: string | null;
@@ -98,6 +100,8 @@ export type PointTextInput = {
 
 export type PointTextFit = {
   point: number;
+  /** The report's own id - the warning links straight to this point. */
+  id: string;
   km: string;
   /** Inches left under the table once the text has shrunk as far as it may. */
   roomLeftIn: number;
@@ -192,6 +196,7 @@ export function findOverlongPoints(points: PointTextInput[]): PointTextFit[] {
     if (!spills && photoHeightIn >= PHOTO_FIT_GOOD_H_IN) continue;
     out.push({
       point: p.point,
+      id: String(p.id ?? ""),
       km: String(p.km ?? "").trim(),
       roomLeftIn: Math.round(roomLeftIn * 100) / 100,
       photoHeightIn: Math.round(photoHeightIn * 100) / 100,
