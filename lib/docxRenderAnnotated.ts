@@ -21,7 +21,14 @@
 import fs from "fs";
 import os from "os";
 import path from "path";
-import { execFileSync } from "child_process";
+import { execFile, execFileSync } from "child_process";
+import { promisify } from "util";
+
+// Node serves every request on one thread. execFileSync holds that thread
+// for the whole of LibreOffice's and Ghostscript's work - many minutes on a
+// 500-page report - so while one person imported, every other page on the
+// site sat waiting. Awaiting the processes frees the thread between them.
+const execFileAsync = promisify(execFile);
 import PizZip from "pizzip";
 import sharp from "sharp";
 
@@ -159,13 +166,39 @@ export async function renderAnnotatedPhotos(buffer: Buffer): Promise<Map<string,
 
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "lbi-annot-"));
   try {
-    // One tiny .docx per drawn photo: the original zip (media + rels intact) with
-    // its body replaced by just this paragraph, on a page as wide as the photo's
+    // One tiny .docx per drawn photo: the report's parts with its body
+    // replaced by just this paragraph, on a page as wide as the photo's
     // container so the shapes keep their positions.
+    //
+    // The skeleton carries every part EXCEPT the photos, and each mini-doc
+    // then gets back only the one photo it draws. Rebuilding the whole
+    // archive per photo meant a 500-page report - where the photos are
+    // nearly all of the bytes - was re-compressed and written to disk once
+    // for EVERY drawn-on photo. That is what made a big import hang.
+    let skeletonBuf: Buffer = buffer;
+    const photoBytes = new Map<string, Buffer>();
+    try {
+      const whole = new PizZip(buffer);
+      for (const t of targets) {
+        if (photoBytes.has(t.zipPath)) continue;
+        const f = whole.file(t.zipPath);
+        if (f) photoBytes.set(t.zipPath, f.asNodeBuffer());
+      }
+      for (const f of whole.file(/^word\/media\//)) whole.remove(f.name);
+      skeletonBuf = whole.generate({ type: "nodebuffer", compression: "DEFLATE" });
+    } catch {
+      // Could not strip the photos out - fall back to the whole archive,
+      // which is slow but still correct.
+      skeletonBuf = buffer;
+      photoBytes.clear();
+    }
+
     const miniPaths: string[] = [];
     targets.forEach((t, idx) => {
       try {
-        const z = new PizZip(buffer);
+        const z = new PizZip(skeletonBuf);
+        const own = photoBytes.get(t.zipPath);
+        if (own) z.file(t.zipPath, own);
         // The page only has to hold this photo and the shapes drawn on it.
         // It used to be 22in tall whatever the photo was, so roughly four
         // fifths of every render was blank paper - painted at full
@@ -192,7 +225,7 @@ export async function renderAnnotatedPhotos(buffer: Buffer): Promise<Map<string,
 
     // One LibreOffice call converts them all (amortises its slow start-up).
     try {
-      execFileSync(
+      await execFileAsync(
         soffice,
         [
           "--headless",
@@ -249,7 +282,7 @@ export async function renderAnnotatedPhotos(buffer: Buffer): Promise<Map<string,
         let rawPng = "";
         if (gs) {
           rawPng = path.join(tmp, `r${idx}.png`);
-          execFileSync(
+          await execFileAsync(
             "gs",
             [
               "-dNOPAUSE",
@@ -265,7 +298,7 @@ export async function renderAnnotatedPhotos(buffer: Buffer): Promise<Map<string,
           );
         } else {
           // No Ghostscript: let LibreOffice render the mini-doc straight to PNG.
-          execFileSync(
+          await execFileAsync(
             soffice,
             ["--headless", `-env:UserInstallation=file://${path.join(tmp, "lo")}`, "--convert-to", "png", "--outdir", tmp, miniPaths[idx]],
             { stdio: "ignore", timeout: 120000 }

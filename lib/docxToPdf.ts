@@ -1,7 +1,14 @@
 import path from "path";
 import fs from "fs";
 import os from "os";
-import { execFileSync } from "child_process";
+import { execFile, execFileSync } from "child_process";
+import { promisify } from "util";
+
+// Node serves every request on one thread. execFileSync holds that thread
+// for the WHOLE conversion - minutes for a big report - so while one person
+// exported a PDF, every other page on the site sat waiting. Awaiting the
+// process instead frees the thread to answer everyone else meanwhile.
+const execFileAsync = promisify(execFile);
 
 /** Locate the LibreOffice binary, or null if it isn't installed. */
 function findSoffice(): string | null {
@@ -38,7 +45,7 @@ export async function convertDocxToPdf(docx: Buffer): Promise<Buffer | null> {
   const outPath = path.join(tmp, "report.pdf");
   try {
     fs.writeFileSync(inPath, docx);
-    execFileSync(
+    await execFileAsync(
       soffice,
       [
         "--headless",
