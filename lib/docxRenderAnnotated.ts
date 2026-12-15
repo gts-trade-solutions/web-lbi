@@ -166,8 +166,16 @@ export async function renderAnnotatedPhotos(buffer: Buffer): Promise<Map<string,
     targets.forEach((t, idx) => {
       try {
         const z = new PizZip(buffer);
+        // The page only has to hold this photo and the shapes drawn on it.
+        // It used to be 22in tall whatever the photo was, so roughly four
+        // fifths of every render was blank paper - painted at full
+        // resolution, then trimmed off and thrown away. That waste is the
+        // slow part of an import. Twice the photo's height plus an inch
+        // leaves ample room for a shape that overhangs it.
+        const photoHighTwips = Math.round(t.pageWidthTwips / (t.aspect > 0 ? t.aspect : 1.4));
+        const pageHighTwips = Math.max(4000, Math.min(31680, photoHighTwips * 2 + 1440));
         const sect =
-          `<w:sectPr><w:pgSz w:w="${t.pageWidthTwips}" w:h="31680"/>` +
+          `<w:sectPr><w:pgSz w:w="${t.pageWidthTwips}" w:h="${pageHighTwips}"/>` +
           `<w:pgMar w:top="0" w:right="0" w:bottom="0" w:left="0" w:header="0" w:footer="0" w:gutter="0"/></w:sectPr>`;
         const body = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>${docOpen}<w:body>${t.paraXml}${sect}</w:body></w:document>`;
         z.file("word/document.xml", body);
