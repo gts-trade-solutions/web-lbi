@@ -358,68 +358,53 @@ async function runImport(args: {
       const routeMap = frontImages.find((f) => /route\s*map/i.test(f.label));
       const drawings = frontImages.filter((f) => f !== routeMap);
 
-      // Route map → project_route_pages (+ objective text when present).
-      if (routeMap) {
-        const up = await uploadFront(routeMap);
-        if (up) {
-          const routeCols = await columnsOf("project_route_pages");
-          await insertRow(
-            "project_route_pages",
-            {
-              id: uuidv4(),
-              project_id: projectId,
-              user_id: authUser.id,
-              objective: objective || null,
-              map_file_url: up.url,
-            },
-            routeCols
-          );
-          routeMapSaved = true;
-        }
+      // One route page carries the front matter: the route map on the page
+      // itself, the vehicle / turning-circle / flow-chart drawings as its
+      // diagram images.
+      //
+      // The drawings used to become a leading report at sort_order 1 instead.
+      // That made them point 1 of the survey and pushed the report's real
+      // first row to 2, which is wrong: the grid must begin where the
+      // report's own table begins. Held here they still print, because the
+      // export renders project_route_page_images as its GA pages.
+      let pageId: string | null = null;
+      if (routeMap || drawings.length) {
+        const routeCols = await columnsOf("project_route_pages");
+        const upMap = routeMap ? await uploadFront(routeMap) : null;
+        pageId = uuidv4();
+        await insertRow(
+          "project_route_pages",
+          {
+            id: pageId,
+            project_id: projectId,
+            user_id: authUser.id,
+            objective: objective || null,
+            map_file_url: upMap?.url || null,
+          },
+          routeCols
+        );
+        if (upMap) routeMapSaved = true;
       }
 
-      // Drawings → one leading report (sort_order 1, before the points which
-      // start at 10) whose photos are the vehicle / turning-circle / flow-chart
-      // images.
-      if (drawings.length) {
-        const drawReportId = uuidv4();
-        await insertRow(
-          "reports",
-          {
-            id: drawReportId,
-            user_id: authUser.id,
-            created_by: authUser.id,
-            project_id: projectId,
-            category: "Route & Vehicle Drawings",
-            description: objective || "Vehicle and route drawings from the survey report.",
-            difficulty: "green",
-            status: "active",
-            sort_order: 1,
-            point_key: "0",
-            source: "imported",
-            ...createdAtField,
-          },
-          reportCols
-        );
-        reportsCreated += 1;
-        let di = 0;
+      if (pageId && drawings.length) {
+        const pageImageCols = await columnsOf("project_route_page_images");
         for (const d of drawings) {
           const up = await uploadFront(d);
           if (!up) continue;
-          di += 1;
+          const base = `${d.label}.${up.base.split(".").pop() || "png"}`;
           await insertRow(
-            "report_photos",
+            "project_route_page_images",
             {
               id: uuidv4(),
-              report_id: drawReportId,
-              url: up.url,
-              file_name: `${d.label}.${up.base.split(".").pop() || "png"}`,
-              point_key: "0",
-              image_key: `0.${di}`,
+              project_page_id: pageId,
+              project_id: projectId,
               user_id: authUser.id,
-              include_in_export: 1,
+              file_url: up.url,
+              file_name: base,
+              mime_type: contentTypeFor(base),
+              file_size: null,
             },
-            photoCols
+            pageImageCols
           );
           drawingsSaved += 1;
         }
