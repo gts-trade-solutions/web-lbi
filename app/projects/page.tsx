@@ -1221,6 +1221,8 @@ export default function ProjectsPage() {
   const imagesInputRef = useRef<HTMLInputElement | null>(null);
   const importDocxRef = useRef<HTMLInputElement | null>(null);
   const [importingDocx, setImportingDocx] = useState(false);
+  // What the server is doing right now, for a big report that takes minutes.
+  const [importProgress, setImportProgress] = useState("");
   // Old-report import must ask for the report's actual date/time — it is the
   // survey date on every point, which would otherwise be the import time.
   const [pendingImportFile, setPendingImportFile] = useState<File | null>(null);
@@ -1240,14 +1242,38 @@ export default function ProjectsPage() {
       const fd = new FormData();
       fd.append("file", file);
       if (reportDate) fd.append("reportDate", reportDate);
+      setImportProgress("Uploading the file…");
       const res = await fetch("/api/projects/import-docx", {
         method: "POST",
         credentials: "include",
         headers: authHeaders(),
         body: fd,
       });
-      const data = await res.json().catch(() => ({} as any));
-      if (!res.ok) throw new Error(data?.detail || data?.error || "Import failed");
+      const started = await res.json().catch(() => ({} as any));
+      if (!res.ok) throw new Error(started?.detail || started?.error || "Import failed");
+
+      // The server answers at once and keeps working. A 1000-page report takes
+      // far longer than any single request may last, so we follow its progress
+      // rather than holding a connection open and being cut off halfway.
+      const jobId = String(started?.jobId || "");
+      if (!jobId) throw new Error("The import did not start");
+      let data: any = null;
+      for (;;) {
+        await new Promise((r) => setTimeout(r, 2000));
+        const sres = await fetch(
+          `/api/projects/import-docx?jobId=${encodeURIComponent(jobId)}`,
+          { credentials: "include", headers: authHeaders() }
+        );
+        const job = await sres.json().catch(() => ({} as any));
+        if (!sres.ok) throw new Error(job?.error || "Lost track of the import");
+        if (job?.stage) {
+          setImportProgress(
+            job.total > 0 ? `${job.stage} — ${job.done} of ${job.total}` : job.stage
+          );
+        }
+        if (job?.status === "done") { data = job.result || {}; break; }
+        if (job?.status === "failed") throw new Error(job?.error || "Import failed");
+      }
       await load();
       toast(
         `Imported "${data.projectName}"\n\n` +
@@ -1261,6 +1287,7 @@ export default function ProjectsPage() {
       toast(e?.message || "Failed to import the report");
     } finally {
       setImportingDocx(false);
+      setImportProgress("");
     }
   };
 
@@ -3486,7 +3513,7 @@ export default function ProjectsPage() {
                   if (f) importOldDocx(f, importDate);
                 }}
               >
-                {importingDocx ? "Importing…" : "Import report"}
+                {importingDocx ? importProgress || "Importing…" : "Import report"}
               </button>
             </div>
           </div>

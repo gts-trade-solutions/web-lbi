@@ -5,6 +5,13 @@
 // tables the rest of the app reads, so an imported project behaves exactly
 // like a normally-created one and can be reviewed/edited in the grid.
 import { promises as fsp } from "fs";
+import {
+  startImportJob,
+  noteImportStage,
+  finishImportJob,
+  failImportJob,
+  getImportJob,
+} from "../../../../lib/importJobs";
 import path from "path";
 import { v4 as uuidv4 } from "uuid";
 import pool from "../../../../lib/db";
@@ -99,24 +106,72 @@ export async function POST(request: Request) {
     if (!/\.(docx|pptx|pdf)$/i.test(file.name)) {
       return Response.json({ error: "Only .docx, .pptx or .pdf files are supported" }, { status: 400 });
     }
-    const isPdf = /\.pdf$/i.test(file.name);
-
-    // Report date/time entered at import: the date the SURVEY was done.
-    // Written to created_at on the POINTS only, so each point carries the
-    // real survey date rather than the day the file was imported.
-    // Deliberately NOT applied to the project row - see the insert below.
-    // Defaults the time to 09:00 if none given.
     const reportDateRaw = String(form.get("reportDate") || "").trim();
-    let importCreatedAt: string | null = null;
-    {
-      const m = reportDateRaw.match(/^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2}))?/);
-      if (m) {
-        importCreatedAt = `${m[1]}-${m[2]}-${m[3]} ${m[4] || "09"}:${m[5] || "00"}:00`;
-      }
-    }
-    const createdAtField = importCreatedAt ? { created_at: importCreatedAt } : {};
-
     const buffer = Buffer.from(await file.arrayBuffer());
+    const fileName = file.name;
+
+    // A 1000-page report takes far longer to rebuild than any one request may
+    // last: nginx cuts a request off after ten minutes and a browser gives up
+    // sooner, which is why a big import looked like it hung. The upload now
+    // answers straight away with a ticket; the work carries on behind it and
+    // the page follows it through GET ?jobId=... below.
+    const jobId = startImportJob(fileName);
+    void runImport({ buffer, fileName, reportDateRaw, authUser, request, jobId }).then(
+      (result) => finishImportJob(jobId, result),
+      (err) => failImportJob(jobId, err)
+    );
+    return Response.json({ ok: true, jobId, fileName }, { status: 202 });
+  } catch (error: any) {
+    if (error?.message === "Unauthorized") {
+      return Response.json({ error: "Unauthorized" }, { status: 401 });
+    }
+    console.error("[api/projects/import-docx] could not start:", error);
+    return Response.json(
+      { error: "Failed to start the import", detail: error?.message || String(error) },
+      { status: 500 }
+    );
+  }
+}
+
+/** How far along an import is. The page asks for this every couple of seconds. */
+export async function GET(request: Request) {
+  try {
+    requireAuth(request);
+  } catch {
+    return Response.json({ error: "Unauthorized" }, { status: 401 });
+  }
+  const jobId = String(new URL(request.url).searchParams.get("jobId") || "").trim();
+  const job = getImportJob(jobId);
+  if (!job) return Response.json({ error: "That import is no longer being tracked" }, { status: 404 });
+  return Response.json(job);
+}
+
+async function runImport(args: {
+  buffer: Buffer;
+  fileName: string;
+  reportDateRaw: string;
+  authUser: any;
+  request: Request;
+  jobId: string;
+}) {
+  const { buffer, fileName, reportDateRaw, authUser, request, jobId } = args;
+  const file = { name: fileName };
+  const isPdf = /\.pdf$/i.test(fileName);
+
+  // Report date/time entered at import: the date the SURVEY was done.
+  // Written to created_at on the POINTS only, so each point carries the
+  // real survey date rather than the day the file was imported.
+  // Deliberately NOT applied to the project row - see the insert below.
+  // Defaults the time to 09:00 if none given.
+  let importCreatedAt: string | null = null;
+  {
+    const m = reportDateRaw.match(/^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2}))?/);
+    if (m) {
+      importCreatedAt = `${m[1]}-${m[2]}-${m[3]} ${m[4] || "09"}:${m[5] || "00"}:00`;
+    }
+  }
+  const createdAtField = importCreatedAt ? { created_at: importCreatedAt } : {};
+  try {
 
     // Keep the raw uploaded file so server-side render tests / the
     // annotation-render step can run against it without needing scp. Overwritten
@@ -134,21 +189,20 @@ export async function POST(request: Request) {
       ? await parsePdfReport(buffer)
       : parseSurveyReport(buffer, file.name);
     if (!points.length) {
-      return Response.json(
-        {
-          error: isPdf
-            ? "No survey points found in this PDF. It may be a scanned/image-only PDF, or use a layout we can't read yet."
-            : "No survey points found in this file. Is it the table-style report?",
-        },
-        { status: 422 }
+      throw new Error(
+        isPdf
+          ? "No survey points found in this PDF. It may be a scanned/image-only PDF, or use a layout we can't read yet."
+          : "No survey points found in this file. Is it the table-style report?"
       );
     }
+    noteImportStage(jobId, `Found ${points.length} points`);
 
     // Render photos that have drawings EXACTLY as Word shows them (every line,
     // freehand included), using LibreOffice when it's available on the server.
     // Any photo not rendered here falls back to getPhoto (clean photo + the
     // vector-drawn overlay). Never fatal to the import.
     let renderedPhotos = new Map<string, Buffer>();
+    noteImportStage(jobId, "Rebuilding photos that have drawings on them");
     if (/\.docx$/i.test(file.name)) {
       try {
         renderedPhotos = await renderAnnotatedPhotos(buffer);
@@ -240,6 +294,7 @@ export async function POST(request: Request) {
         reportCols
       );
       reportsCreated += 1;
+      noteImportStage(jobId, "Saving points and photos", reportsCreated, points.length);
       sortOrder += 10;
 
       // Upload this point's photos.
@@ -390,7 +445,7 @@ export async function POST(request: Request) {
       },
     });
 
-    return Response.json({
+    return {
       ok: true,
       projectId,
       projectName,
@@ -402,15 +457,9 @@ export async function POST(request: Request) {
       routeMapSaved,
       drawingsSaved,
       withCoords: points.filter((p) => Number.isFinite(p.latitude) && Number.isFinite(p.longitude)).length,
-    });
+    };
   } catch (error: any) {
-    if (error?.message === "Unauthorized") {
-      return Response.json({ error: "Unauthorized" }, { status: 401 });
-    }
-    console.error("[api/projects/import-docx] error:", error);
-    return Response.json(
-      { error: "Failed to import report", detail: error?.message || String(error) },
-      { status: 500 }
-    );
+    console.error("[api/projects/import-docx] import failed:", error);
+    throw error;
   }
 }
