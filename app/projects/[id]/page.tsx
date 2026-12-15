@@ -24,6 +24,8 @@ import { descriptionForCategory } from "../../../lib/observationTemplates";
 import { fetchPhotoBlob, loadCanvasSafeImage } from "../../../lib/authedImage";
 import { replacePhotoImage } from "../../../lib/replacePhoto";
 import { photoThumbUrl, showOriginalInstead } from "../../../lib/photoThumb";
+import { findOverlongPoints, STD_PHOTO_H_IN } from "../../../lib/pointTextFit";
+import { composeObservation } from "../../../lib/observationTemplates";
 import { listWithNewPoint } from "../../../lib/insertPointLocally";
 import {
   buildStandardConclusionHtml,
@@ -145,6 +147,19 @@ function ownKm(r: ReportRow): number {
 // The place name this point shows in the report's LOCATION cell. Mirrors
 // getExistingLocation() in lib/reenaTemplateExport.ts so the grid shows the
 // same text the document will. Empty means the export reverse-geocodes one.
+// KM as the export reads it: `kms` first, then `km` - either column may hold
+// it depending on where the point came from (mobile capture / import).
+function rowKmText(r: ReportRow): string {
+  for (const c of [r.kms, r.km]) {
+    const s = String(c ?? "").trim();
+    if (s !== "") {
+      const n = Number(s);
+      return Number.isFinite(n) ? fmtKm(n) : s;
+    }
+  }
+  return "";
+}
+
 function rowLocation(r: ReportRow): string {
   for (const c of [r.location, r.address, r.resolved_location, r.location_name]) {
     const s = String(c ?? "").trim();
@@ -491,7 +506,14 @@ function downloadPreparedFile(f: PreparedFile) {
  * server URL natively, which sidesteps Chrome's "Failed to fetch / no
  * data found for resource" failure mode on large fetch responses.
  */
-type ExportDocxResult = { blob: Blob | null; fileName: string; downloadUrl?: string };
+type OverlongPoint = { point: number; km: string; shortOfInches: number };
+type ExportDocxResult = {
+  blob: Blob | null;
+  fileName: string;
+  downloadUrl?: string;
+  /** Points whose text pushed their photo onto the next page. */
+  overlongPoints?: OverlongPoint[];
+};
 
 const DOCX_MIME =
   "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
@@ -631,6 +653,7 @@ async function fetchProjectExportDocx(params: {
     downloadUrl?: string;
     bytes?: number;
     error?: string;
+    overlongPoints?: Array<{ point: number; km: string; shortOfInches: number }>;
   } = {};
   try {
     envelope = await res.json();
@@ -676,7 +699,31 @@ async function fetchProjectExportDocx(params: {
     }
   }
 
-  return { blob: null, fileName, downloadUrl: envelope.downloadUrl };
+  // Word puts a point's photo on the next page when its two text cells fill
+  // the page on their own. The export measures that and says which points it
+  // happened to, so the user can shorten them instead of finding out by
+  // reading the finished report.
+  const overlong = envelope.overlongPoints || [];
+  if (overlong.length) {
+    const where = overlong
+      .slice(0, 6)
+      .map((p) => (p.km ? `#${p.point} (KM ${p.km})` : `#${p.point}`))
+      .join(', ');
+    const more = overlong.length > 6 ? ` and ${overlong.length - 6} more` : '';
+    const plural = overlong.length > 1 ? 's' : '';
+    toast(
+      `Photo moved to the next page on ${overlong.length} point${plural}: ${where}${more}.` +
+        `\n\nThe Observation and Remarks on those points are too long to leave room ` +
+        `for the picture. Shorten them and export again to keep each photo with its own table.`
+    );
+  }
+
+  return {
+    blob: null,
+    fileName,
+    downloadUrl: envelope.downloadUrl,
+    overlongPoints: overlong,
+  };
 }
 
 function clamp(n: number, a: number, b: number) {
@@ -1166,6 +1213,40 @@ export default function ProjectReportsPage() {
     const selectedCount = filteredSortedReports.filter((r) => selected[r.id]).length;
     return { shown, last, selectedCount };
   }, [filteredSortedReports, selected]);
+
+  // The points that the NEXT export will actually contain, in the order they
+  // will appear in the file. "Selected points" renumbers them, so this - not
+  // the whole project - is what the long-text warning must be measured on.
+  const pointsForExport = useMemo(() => {
+    if (exportMode === "selectedOne" || exportMode === "selectedSplit") {
+      return filteredSortedReports.filter((r) => selected[r.id]);
+    }
+    if (exportMode === "all") return reports;
+    return filteredSortedReports; // "listed"
+  }, [exportMode, reports, filteredSortedReports, selected]);
+
+  // Points whose OBSERVATION / REMARKS text is long enough to cost their photo
+  // its size, or its place on the page. Measured here rather than on the
+  // server so it always matches the points about to be exported, and so it
+  // re-measures the moment the text or the selection changes.
+  const longTextPoints = useMemo(
+    () =>
+      findOverlongPoints(
+        pointsForExport.map((r, idx) => ({
+          point: idx + 1,
+          km: rowKmText(r),
+          location: rowLocation(r),
+          // The export prints composeObservation(description, category), so a
+          // point with a blank description still shows its category sentence.
+          observation: composeObservation(
+            String(r.description ?? ""),
+            String(r.category ?? "")
+          ),
+          remarks: String(r.remarks_action ?? ""),
+        }))
+      ),
+    [pointsForExport]
+  );
 
   const selectedIdsInOrder = useMemo(() => {
     return filteredSortedReports.filter((r) => selected[r.id]).map((r) => r.id);
@@ -4209,6 +4290,56 @@ export default function ProjectReportsPage() {
               <div style={styles.modalHint}>
                 Generate file first (with an estimated timer), then click <b>Download now</b>.
               </div>
+
+              {exportFormat !== "gpx" && longTextPoints.length > 0 && (
+                <div
+                  style={{
+                    marginTop: 10,
+                    padding: "10px 12px",
+                    borderRadius: 10,
+                    border:
+                      "1px solid " +
+                      (longTextPoints.some((p) => p.level === "spills") ? "#F0A8A8" : "#F2D08A"),
+                    background: longTextPoints.some((p) => p.level === "spills")
+                      ? "#FDF2F2"
+                      : "#FFF9EC",
+                    color: "#5A3A12",
+                    fontSize: 13,
+                    lineHeight: 1.5,
+                  }}
+                >
+                  <div style={{ fontWeight: 700, marginBottom: 4 }}>
+                    {longTextPoints.some((p) => p.level === "spills")
+                      ? "Text too long - the photo will move to the next page"
+                      : "Text is long - the photo will be printed smaller"}
+                  </div>
+                  <div>
+                    {longTextPoints.some((p) => p.level === "spills")
+                      ? "On these points the OBSERVATION / REMARKS text fills the page, so the photo cannot print under its own table. Shorten the text on them, then export."
+                      : "On these points the text leaves less room, so the photo is shrunk to fit under its table. Shorten the text if you want a bigger photo."}
+                  </div>
+                  <ul style={{ margin: "6px 0 0", paddingLeft: 18 }}>
+                    {longTextPoints.slice(0, 8).map((p) => (
+                      <li key={p.point}>
+                        <b>Point #{p.point}</b>
+                        {p.km ? ` (KM ${p.km})` : ""} —{" "}
+                        {p.longest === "remarks"
+                          ? "REMARKS"
+                          : p.longest === "location"
+                            ? "LOCATION"
+                            : "OBSERVATION"}{" "}
+                        is the long one
+                        {p.level === "spills"
+                          ? " · photo goes to the next page"
+                          : ` · photo printed at ${p.photoHeightIn.toFixed(1)}in instead of ${STD_PHOTO_H_IN.toFixed(1)}in`}
+                      </li>
+                    ))}
+                  </ul>
+                  {longTextPoints.length > 8 && (
+                    <div style={{ marginTop: 4 }}>…and {longTextPoints.length - 8} more.</div>
+                  )}
+                </div>
+              )}
 
               <div style={{ marginTop: 4 }}>
                 <div style={styles.routeLabel}>Format</div>

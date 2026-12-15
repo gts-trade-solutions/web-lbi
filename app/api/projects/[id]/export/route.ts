@@ -412,6 +412,9 @@ async function renderAndRespond(args: {
         fileName: safeFileName,
         downloadUrl,
         bytes: outBuffer.length,
+        // Points whose text left no room for their photo, so Word moved the
+        // photo off its own page. The page tells the user which to shorten.
+        overlongPoints: result.overlongPoints || [],
       },
       {
         status: 200,

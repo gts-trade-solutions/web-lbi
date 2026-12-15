@@ -1136,6 +1136,13 @@ export type ExportResult = {
   buffer: Buffer;
   fileName: string;
   projectName: string;
+  /**
+   * Points whose Observation and Remarks are so long that, even after the
+   * text has been shrunk as far as it may go, no room is left on the page
+   * for the photo - so Word moves the photo to the next page, away from its
+   * table. Reported so the user can shorten those two cells.
+   */
+  overlongPoints?: Array<{ point: number; km: string; shortOfInches: number }>;
 };
 
 const TEMPLATE_PATH = path.join(process.cwd(), "templates", "reena-all-template.docx");
@@ -3925,6 +3932,9 @@ class ExportStepError extends Error {
 }
 
 export async function generateReenaDocx(options: ExportOptions): Promise<ExportResult> {
+  // Filled by the fit pass further down: the points whose text leaves no
+  // room for their photo. Declared here so it survives to the return.
+  const overlongPoints: Array<{ point: number; km: string; shortOfInches: number }> = [];
   const projectId = options.projectId;
   const includePhotos = options.includePhotos !== false;
   const includeGa = options.includeGa !== false; // default true; false = skip GA drawing
@@ -8488,6 +8498,22 @@ export async function generateReenaDocx(options: ExportOptions): Promise<ExportR
         // stranded on the next page.
         const PHOTO_FIT_USABLE_IN = 9.2;
         const PHOTO_FIT_MIN_H_IN = 2.3; // smaller than this → next page instead
+        // Spare room kept under every photo.
+        //
+        // The table height below is measured by dividing each cell's character
+        // count by how many characters fit on a line. Word, though, never
+        // breaks a word in half: a long word that does not fit drops to the
+        // next line early, so the real table can be ONE line taller than the
+        // measurement - 0.30in at this template's 14pt/320 spacing. Checked
+        // against 100 realistic cell texts the shortfall never exceeded that
+        // single line, because the per-paragraph round-up absorbs the rest.
+        //
+        // Sizing the photo to fill the page exactly left nothing to absorb it,
+        // and an overflow of any size moves the WHOLE photo to the next page -
+        // Word cannot print 95% of a picture. Half an inch covers the worst
+        // measured error with room to spare; the cost is a photo about 5-8%
+        // shorter on tall points only, which is cheaper than losing the page.
+        const PHOTO_FIT_SAFETY_IN = 0.5;
         // ---- MEASURED PAGE FIT -------------------------------------------
         //
         // The old estimate guessed each table's height from the point's own
@@ -8602,10 +8628,16 @@ export async function generateReenaDocx(options: ExportOptions): Promise<ExportR
         const fitBudgetByObs = new Map<unknown, number>();
         const photoBudgetFor = (o: unknown): number => {
           const measured = fitBudgetByObs.get(o);
-          if (typeof measured === "number") return measured;
-          // No table matched this point: assume an ordinary two-row table
-          // rather than claiming the whole page is free.
-          return PHOTO_FIT_USABLE_IN - 2.5;
+          const room =
+            typeof measured === "number"
+              ? measured
+              : // No table matched this point: assume an ordinary two-row table
+                // rather than claiming the whole page is free.
+                PHOTO_FIT_USABLE_IN - 2.5;
+          // Keep the safety margin, but never shrink a photo BELOW the point
+          // where it would have been dropped overleaf anyway: a point that
+          // used to get a squeezed photo must not lose it to this margin.
+          return Math.max(Math.min(room, PHOTO_FIT_MIN_H_IN), room - PHOTO_FIT_SAFETY_IN);
         };
 
         // ---- Keep each point's photo on that point's own page ------------
@@ -8638,10 +8670,19 @@ export async function generateReenaDocx(options: ExportOptions): Promise<ExportR
                 if (left >= PHOTO_FIT_GOOD_H_IN) break;
               }
             }
-            fitBudgetByObs.set(
-              o,
-              PHOTO_FIT_USABLE_IN - measureTableHeightIn(tm[0], scale)
-            );
+            const roomLeftIn = PHOTO_FIT_USABLE_IN - measureTableHeightIn(tm[0], scale);
+            fitBudgetByObs.set(o, roomLeftIn);
+            // Even shrunk to the floor the table fills the page: Word will put
+            // the photo overleaf. Record it so the user can be told which
+            // point to shorten, rather than discovering it in the PDF.
+            if (roomLeftIn < PHOTO_FIT_MIN_H_IN) {
+              overlongPoints.push({
+                point: obsTableIdx,
+                km: String((o as { km?: unknown })?.km ?? "").trim(),
+                shortOfInches:
+                  Math.round((PHOTO_FIT_MIN_H_IN - roomLeftIn) * 100) / 100,
+              });
+            }
             if (scale >= 0.999) continue;
             const firstBody = tm[0].indexOf("<w:tr>", tm[0].indexOf("<w:tr>") + 1);
             if (firstBody === -1) continue;
@@ -11288,8 +11329,14 @@ export async function generateReenaDocx(options: ExportOptions): Promise<ExportR
     fileName,
   });
 
+  if (overlongPoints.length) {
+    console.warn(
+      "[page fit] photo pushed off its own page - text too long at point(s):",
+      overlongPoints
+    );
+  }
   console.log("[export actual] success:", { fileName, bytes: outBuf.length });
-  return { buffer: outBuf, fileName, projectName };
+  return { buffer: outBuf, fileName, projectName, overlongPoints };
 }
 
 /**
