@@ -23,6 +23,7 @@ import {
 import { descriptionForCategory } from "../../../lib/observationTemplates";
 import { fetchPhotoBlob, loadCanvasSafeImage } from "../../../lib/authedImage";
 import { replacePhotoImage } from "../../../lib/replacePhoto";
+import { photoThumbUrl, showOriginalInstead } from "../../../lib/photoThumb";
 import { listWithNewPoint } from "../../../lib/insertPointLocally";
 import {
   buildStandardConclusionHtml,
@@ -3463,7 +3464,14 @@ export default function ProjectReportsPage() {
                           >
                             {ph.url ? (
                               // eslint-disable-next-line @next/next/no-img-element
-                              <img src={ph.url} alt="" style={{ width: "100%", height: "100%", objectFit: "cover", display: "block" }} />
+                              <img
+                                src={photoThumbUrl(ph.url, 200)}
+                                onError={(e) => showOriginalInstead(e, ph.url)}
+                                loading="lazy"
+                                decoding="async"
+                                alt=""
+                                style={{ width: "100%", height: "100%", objectFit: "cover", display: "block" }}
+                              />
                             ) : null}
                             <span
                               style={{
@@ -5452,7 +5460,10 @@ export default function ProjectReportsPage() {
                                         ) : (
                                           // eslint-disable-next-line @next/next/no-img-element
                                           <img
-                                            src={p.url}
+                                            src={photoThumbUrl(p.url, 400)}
+                                            onError={(e) => showOriginalInstead(e, p.url)}
+                                            loading="lazy"
+                                            decoding="async"
                                             alt={p.file_name || "Report photo"}
                                             onClick={() =>
                                               setPhotoPreview({
@@ -7230,7 +7241,10 @@ function EditReportModal({
                     ) : (
                       <a href={p.url} target="_blank" rel="noreferrer">
                         <img
-                          src={p.url}
+                          src={photoThumbUrl(p.url, 300)}
+                          onError={(e) => showOriginalInstead(e, p.url)}
+                          loading="lazy"
+                          decoding="async"
                           alt={p.file_name || ""}
                           style={{ width: "100%", height: 90, objectFit: "cover", display: "block" }}
                         />
@@ -7621,7 +7635,10 @@ function PhotoUploadModal({
                   {p.url ? (
                     // eslint-disable-next-line @next/next/no-img-element
                     <img
-                      src={p.url}
+                      src={photoThumbUrl(p.url, 300)}
+                      onError={(e) => showOriginalInstead(e, p.url)}
+                      loading="lazy"
+                      decoding="async"
                       alt={p.file_name || "Report photo"}
                       style={{
                         width: "100%",
