@@ -1,6 +1,7 @@
 "use client";
 
 import { toast } from "../../../components/Toast";
+import { photoThumbUrl, showOriginalInstead } from "../../../lib/photoThumb";
 import { useEffect, useMemo, useState } from "react";
 import { supabase } from "../../../lib/supabase";
 import type { Report, ReportPhoto, ReportPathPoint } from "@/types/db";
@@ -262,7 +263,14 @@ export default function ReportDetailPage({ params }: { params: { id: string } })
           <div style={styles.photoGrid}>
             {resolvedPhotoUrls.map((src, idx) => (
               <a key={src + idx} href={src} target="_blank" rel="noreferrer" style={styles.photoLink}>
-                <img src={src} alt="" style={styles.photo} />
+                <img
+                  src={photoThumbUrl(src, 500)}
+                  onError={(e) => showOriginalInstead(e, src)}
+                  loading="lazy"
+                  decoding="async"
+                  alt=""
+                  style={styles.photo}
+                />
               </a>
             ))}
           </div>
