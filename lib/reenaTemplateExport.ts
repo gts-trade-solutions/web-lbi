@@ -1933,9 +1933,13 @@ function conclusionBlocksToOoxml(
         `</w:p>`
     );
   };
-  // Text that is not inside any block tag still has to print.
+  // Text that is not inside any block tag still has to print. A picture
+  // counts as something to print too: the browser's editor usually leaves an
+  // <img> as a sibling of the paragraphs rather than inside one, and an image
+  // carries no text at all, so testing only for text silently dropped it.
   const pushLooseText = (chunk: string) => {
-    if (!chunk || !stripHtml(chunk).trim()) return;
+    if (!chunk) return;
+    if (!stripHtml(chunk).trim() && !/<img\b/i.test(chunk)) return;
     pushText(chunk, "");
   };
 

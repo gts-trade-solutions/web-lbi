@@ -7985,7 +7985,12 @@ function RouteSetupModal({
         if (!fresh) continue;
         // Replace the src of every img carrying this key.
         out = out.replace(
-          new RegExp('<img([^>]*?)data-key="' + key.replace(/[.*+?^${}()|[\]\\]/g, "\\  // Apply a toolbar command to the current selection in the Conclusion box.") + '"([^>]*?)>', "gi"),
+          new RegExp(
+            '<img([^>]*?)data-key="' +
+              key.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") +
+              '"([^>]*?)>',
+            "gi"
+          ),
           (tag) =>
             tag.replace(/\bsrc\s*=\s*"[^"]*"/i, `src="${fresh}"`)
         );
