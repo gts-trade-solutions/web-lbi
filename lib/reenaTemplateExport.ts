@@ -1143,6 +1143,8 @@ export type ExportResult = {
    * table. Reported so the user can shorten those two cells.
    */
   overlongPoints?: Array<{ point: number; km: string; shortOfInches: number }>;
+  /** Points whose photo could not be fetched, with the reason. */
+  missingPhotoPoints?: Array<{ point: number; km: string; reason: string }>;
 };
 
 const TEMPLATE_PATH = path.join(process.cwd(), "templates", "reena-all-template.docx");
@@ -3935,6 +3937,12 @@ export async function generateReenaDocx(options: ExportOptions): Promise<ExportR
   // Filled by the fit pass further down: the points whose text leaves no
   // room for their photo. Declared here so it survives to the return.
   const overlongPoints: Array<{ point: number; km: string; shortOfInches: number }> = [];
+  /**
+   * Points that printed "Photo not available" even though the report has a
+   * photo for them. An export must never lose a picture silently - the user
+   * is told which points to check rather than finding out in the PDF.
+   */
+  const missingPhotoPoints: Array<{ point: number; km: string; reason: string }> = [];
   const projectId = options.projectId;
   const includePhotos = options.includePhotos !== false;
   const includeGa = options.includeGa !== false; // default true; false = skip GA drawing
@@ -4955,7 +4963,19 @@ export async function generateReenaDocx(options: ExportOptions): Promise<ExportR
   // min 4 min, max 45 min so very large reports aren't cut off. NOTE: the
   // server's reverse-proxy read timeout (nginx proxy_read_timeout) must be
   // raised to match, or the request is cut off before the file is ready.
-  const PHOTO_PHASE_DEADLINE_MS = Math.min(2_700_000, Math.max(240_000, expandedReports.length * 700));
+  // 3s a point, not 700ms. A survey photo is a 4096x3072 JPEG of roughly
+  // 1.8MB: fetching it from S3 and resizing it does not happen in 0.7s, so on
+  // a long route the phase ran out partway and EVERY point after that quietly
+  // printed "Photo not available" - photos up to point N, none after it.
+  //
+  // The ceiling is 25 minutes, not 45: nginx's proxy_read_timeout is 1800s,
+  // so a 45-minute phase could never finish anyway - the proxy would cut the
+  // request off first and the user would get nothing at all. 25 minutes
+  // leaves the render and the PDF conversion room inside that budget.
+  const PHOTO_PHASE_DEADLINE_MS = Math.min(
+    1_500_000,
+    Math.max(600_000, expandedReports.length * 3_000)
+  );
   const phaseStartedAt = Date.now();
   let phaseDeadlineHit = false;
 
@@ -5388,6 +5408,21 @@ export async function generateReenaDocx(options: ExportOptions): Promise<ExportR
     // Spec-required missing-photo log so the failure mode is visible at a
     // glance. Fires when the per-row resolution did not produce a buffer.
     if (!hasObservationPhoto) {
+      // Only report points that HAD a photo and LOST it. Two reasons are not
+      // faults and must never raise an alarm: a point the surveyor never
+      // photographed, and an export the user deliberately ran without photos
+      // - that one would otherwise flag every single point in the report.
+      const NOT_A_FAULT = new Set([
+        "no report_photos rows for report_id",
+        "includePhotos=false",
+      ]);
+      if (photoMissingReason && !NOT_A_FAULT.has(photoMissingReason)) {
+        missingPhotoPoints.push({
+          point: observations.length + 1,
+          km: String((r as { km?: unknown; kms?: unknown })?.kms ?? (r as { km?: unknown })?.km ?? "").trim(),
+          reason: photoMissingReason,
+        });
+      }
       console.warn("[DOCX photo missing]", {
         index: i,
         report_id: rid,
@@ -11336,7 +11371,13 @@ export async function generateReenaDocx(options: ExportOptions): Promise<ExportR
     );
   }
   console.log("[export actual] success:", { fileName, bytes: outBuf.length });
-  return { buffer: outBuf, fileName, projectName, overlongPoints };
+  if (missingPhotoPoints.length) {
+    console.warn(
+      "[photo missing] point(s) printed 'Photo not available' despite having a photo:",
+      missingPhotoPoints
+    );
+  }
+  return { buffer: outBuf, fileName, projectName, overlongPoints, missingPhotoPoints };
 }
 
 /**

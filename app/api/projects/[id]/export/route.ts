@@ -415,6 +415,9 @@ async function renderAndRespond(args: {
         // Points whose text left no room for their photo, so Word moved the
         // photo off its own page. The page tells the user which to shorten.
         overlongPoints: result.overlongPoints || [],
+        // Points that printed "Photo not available" even though a photo
+        // exists, so a lost picture is never discovered in the PDF.
+        missingPhotoPoints: result.missingPhotoPoints || [],
       },
       {
         status: 200,

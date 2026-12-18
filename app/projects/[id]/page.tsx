@@ -654,6 +654,7 @@ async function fetchProjectExportDocx(params: {
     bytes?: number;
     error?: string;
     overlongPoints?: Array<{ point: number; km: string; shortOfInches: number }>;
+    missingPhotoPoints?: Array<{ point: number; km: string; reason: string }>;
   } = {};
   try {
     envelope = await res.json();
@@ -715,6 +716,29 @@ async function fetchProjectExportDocx(params: {
       `Photo moved to the next page on ${overlong.length} point${plural}: ${where}${more}.` +
         `\n\nThe Observation and Remarks on those points are too long to leave room ` +
         `for the picture. Shorten them and export again to keep each photo with its own table.`
+    );
+  }
+
+  // A point whose photo could not be fetched prints "Photo not available".
+  // That used to happen silently - the user only found it by reading the
+  // finished report, which is exactly how it was reported to us.
+  const noPhoto = envelope.missingPhotoPoints || [];
+  if (noPhoto.length) {
+    const where = noPhoto
+      .slice(0, 6)
+      .map((p) => (p.km ? `#${p.point} (KM ${p.km})` : `#${p.point}`))
+      .join(", ");
+    const more = noPhoto.length > 6 ? ` and ${noPhoto.length - 6} more` : "";
+    const plural = noPhoto.length > 1 ? "s" : "";
+    // Every point sharing one reason means one cause, worth naming.
+    const reasons = Array.from(new Set(noPhoto.map((p) => p.reason)));
+    const because =
+      reasons.length === 1 && /deadline/i.test(reasons[0])
+        ? "The export ran out of time fetching photos. Try exporting a smaller batch of points."
+        : "Those photos could not be downloaded. Check they still open in the points list, then export again.";
+    toast(
+      `"Photo not available" printed on ${noPhoto.length} point${plural}: ${where}${more}.` +
+        `\n\n${because}`
     );
   }
 
