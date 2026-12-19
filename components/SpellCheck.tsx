@@ -16,10 +16,51 @@ import React, { useState } from "react";
 
 export type SpellMiss = { word: string; suggestions: string[]; count: number };
 
+/** One grammar problem, with the exact span it covers in that field's text. */
+export type GrammarMiss = {
+  rule: string;
+  message: string;
+  start: number;
+  end: number;
+  text: string;
+  suggestion: string;
+};
+
 function authHeaders(): Record<string, string> {
   const token =
     typeof window !== "undefined" ? localStorage.getItem("auth_token") : null;
   return token ? { Authorization: `Bearer ${token}` } : {};
+}
+
+/**
+ * Where a grammar finding's wording actually sits in `src` right now, and
+ * `src` with the suggestion put in its place.
+ *
+ * The position the checker reported is only trusted when the text at that
+ * position is still the text the finding claims - the writer may have typed
+ * more since the check ran, which moves everything after it. Failing that,
+ * the phrase is looked up, but ONLY when the field holds it once, so a fix
+ * can never land in the wrong sentence. `at` is -1 when it cannot be placed
+ * safely, and then `next` is `src` byte for byte.
+ */
+export function placeGrammarFix(src: string, issue: GrammarMiss): { at: number; next: string } {
+  const unchanged = { at: -1, next: src };
+  if (!issue || typeof src !== "string") return unchanged;
+  if (!issue.text || issue.suggestion === issue.text) return unchanged;
+
+  let at = -1;
+  if (src.slice(issue.start, issue.end) === issue.text) {
+    at = issue.start;
+  } else {
+    const first = src.indexOf(issue.text);
+    if (first >= 0 && first === src.lastIndexOf(issue.text)) at = first;
+  }
+  if (at < 0) return unchanged;
+
+  return {
+    at,
+    next: src.slice(0, at) + issue.suggestion + src.slice(at + issue.text.length),
+  };
 }
 
 export type SpellCheckApi = {
@@ -27,8 +68,11 @@ export type SpellCheckApi = {
   spellRun: boolean;
   spellDesc: SpellMiss[];
   spellRem: SpellMiss[];
+  grammarDesc: GrammarMiss[];
+  grammarRem: GrammarMiss[];
   runSpellCheck: () => void | Promise<void>;
   applySpellFix: (field: "description" | "remarks", token: string, sug: string) => void;
+  applyGrammarFix: (field: "description" | "remarks", issue: GrammarMiss) => void;
   ignoreSpellWord: (token: string) => void;
   /**
    * Clear the findings. A form that stays mounted between points - the
@@ -50,6 +94,8 @@ export function useSpellCheck(
   const [spellRun, setSpellRun] = useState(false);
   const [spellDesc, setSpellDesc] = useState<SpellMiss[]>([]);
   const [spellRem, setSpellRem] = useState<SpellMiss[]>([]);
+  const [grammarDesc, setGrammarDesc] = useState<GrammarMiss[]>([]);
+  const [grammarRem, setGrammarRem] = useState<GrammarMiss[]>([]);
   // Set when the check could not be RUN - the session timed out, or the
   // server did not answer. Without this a failure looked exactly like a
   // clean result: empty findings and a green "No spelling mistakes found",
@@ -74,22 +120,30 @@ export function useSpellCheck(
       if (!res.ok || !data?.results) {
         setSpellDesc([]);
         setSpellRem([]);
+        setGrammarDesc([]);
+        setGrammarRem([]);
         setSpellRun(false);
         setSpellErr(
           res.status === 401
-            ? "Could not check the spelling - you have been signed out. Sign in again, then try."
-            : "Could not check the spelling just now. Your wording has not been read, so try again."
+            ? "Could not check your wording - you have been signed out. Sign in again, then try."
+            : "Could not check your wording just now. It has not been read, so try again."
         );
         return;
       }
       setSpellDesc(Array.isArray(data.results.description) ? data.results.description : []);
       setSpellRem(Array.isArray(data.results.remarks) ? data.results.remarks : []);
+      // A server that only knows about spelling simply sends no grammar.
+      const g = data.grammar || {};
+      setGrammarDesc(Array.isArray(g.description) ? g.description : []);
+      setGrammarRem(Array.isArray(g.remarks) ? g.remarks : []);
       setSpellRun(true);
     } catch {
       setSpellDesc([]);
       setSpellRem([]);
+      setGrammarDesc([]);
+      setGrammarRem([]);
       setSpellRun(false);
-      setSpellErr("Could not check the spelling just now. Your wording has not been read, so try again.");
+      setSpellErr("Could not check your wording just now. It has not been read, so try again.");
     } finally {
       setSpellBusy(false);
     }
@@ -121,6 +175,51 @@ export function useSpellCheck(
     }
   };
 
+  /**
+   * Put the suggested wording in place of the span the finding covers, and
+   * bring the rest of this field's findings back into step with the text.
+   *
+   * The replacement itself goes through placeGrammarFix inside a state
+   * updater, so it always reads the wording as it stands at that instant -
+   * two Fix presses in a row can never undo one another.
+   */
+  const applyGrammarFix = (field: "description" | "remarks", issue: GrammarMiss) => {
+    const src = field === "description" ? description : remarksAction;
+    const { at } = placeGrammarFix(src, issue);
+    const apply = (cur: string) => placeGrammarFix(cur, issue).next;
+
+    const sameRow = (x: GrammarMiss) =>
+      x.rule === issue.rule && x.start === issue.start && x.end === issue.end && x.text === issue.text;
+
+    // The fixed row always goes. When the wording could not be placed at all
+    // - the surveyor has rewritten that part since the check ran - that is
+    // all that happens: the text is left completely alone.
+    const retune = (l: GrammarMiss[]) => {
+      const rest = l.filter((x) => !sameRow(x));
+      if (at < 0) return rest;
+      // The others were measured against the text BEFORE this fix. Anything
+      // that overlapped the corrected span no longer describes what is there,
+      // and anything after it has moved. Every fix re-checks its own wording
+      // before touching the text, so a position that drifts is never unsafe.
+      const shift = at - issue.start + (issue.suggestion.length - issue.text.length);
+      return rest
+        .filter((x) => x.end <= issue.start || x.start >= issue.end)
+        .map((x) =>
+          x.start >= issue.end && shift !== 0
+            ? { ...x, start: x.start + shift, end: x.end + shift }
+            : x
+        );
+    };
+
+    if (field === "description") {
+      if (at >= 0) setDescription(apply);
+      setGrammarDesc(retune);
+    } else {
+      if (at >= 0) setRemarksAction(apply);
+      setGrammarRem(retune);
+    }
+  };
+
   // Teach the checker a word (persist in this browser) so it stops flagging it.
   const ignoreSpellWord = (token: string) => {
     const w = token.replace(/['’]/g, "").toLowerCase();
@@ -139,6 +238,8 @@ export function useSpellCheck(
   const resetSpellCheck = () => {
     setSpellDesc([]);
     setSpellRem([]);
+    setGrammarDesc([]);
+    setGrammarRem([]);
     setSpellRun(false);
     setSpellBusy(false);
     setSpellErr("");
@@ -149,8 +250,11 @@ export function useSpellCheck(
     spellRun,
     spellDesc,
     spellRem,
+    grammarDesc,
+    grammarRem,
     runSpellCheck,
     applySpellFix,
+    applyGrammarFix,
     ignoreSpellWord,
     resetSpellCheck,
     spellErr,
@@ -175,6 +279,12 @@ type Theme = {
   ignoreBg: string;
   ignoreColor: string;
   muted: string;
+  // Grammar reads in a second colour, so a wording problem is never
+  // mistaken for a misspelled word sitting in the same panel.
+  gramColor: string;
+  gramBorder: string;
+  gramBg: string;
+  gramBtnColor: string;
 };
 
 const LIGHT: Theme = {
@@ -183,6 +293,7 @@ const LIGHT: Theme = {
   wordColor: "#B42318", wavy: "#F97066", arrow: "#98A2B3",
   sugBorder: "#A6F4C5", sugBg: "#ECFDF3", sugColor: "#067647",
   ignoreBorder: "#E5E7EB", ignoreBg: "#fff", ignoreColor: "#475467", muted: "#98A2B3",
+  gramColor: "#B54708", gramBorder: "#FEC84B", gramBg: "#FFFAEB", gramBtnColor: "#B54708",
 };
 
 // Tuned against the Route map's modal (#0f172a card, #0b1220 inputs) so the
@@ -193,9 +304,10 @@ const DARK: Theme = {
   wordColor: "#FCA5A5", wavy: "#F87171", arrow: "#64748B",
   sugBorder: "#166534", sugBg: "#0B2E1C", sugColor: "#86EFAC",
   ignoreBorder: "#334155", ignoreBg: "#0B1220", ignoreColor: "#CBD5E1", muted: "#64748B",
+  gramColor: "#FCD34D", gramBorder: "#92400E", gramBg: "#2A1F0B", gramBtnColor: "#FDE68A",
 };
 
-/** The "Check spelling" button and its all-clear message. */
+/** The "Check spelling & grammar" button and its all-clear message. */
 export function SpellCheckButton({
   spell,
   dark = false,
@@ -205,6 +317,14 @@ export function SpellCheckButton({
 }) {
   const t = dark ? DARK : LIGHT;
   const { spellBusy, spellRun, spellDesc, spellRem, runSpellCheck } = spell;
+  // All four lists have to be empty before the all-clear is shown. Counting
+  // only the spelling ones would say "nothing found" while wording problems
+  // were listed right underneath it.
+  const allClear =
+    spellDesc.length === 0 &&
+    spellRem.length === 0 &&
+    spell.grammarDesc.length === 0 &&
+    spell.grammarRem.length === 0;
   return (
     <div style={{ display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap" }}>
       <button
@@ -222,13 +342,13 @@ export function SpellCheckButton({
           cursor: "pointer",
           opacity: spellBusy ? 0.7 : 1,
         }}
-        title="Check Observation and Remarks for spelling mistakes"
+        title="Check Observation and Remarks for spelling and grammar mistakes"
       >
-        {spellBusy ? "Checking…" : "🔤 Check spelling"}
+        {spellBusy ? "Checking…" : "🔤 Check spelling & grammar"}
       </button>
-      {spellRun && !spellBusy && spellDesc.length === 0 && spellRem.length === 0 ? (
+      {spellRun && !spellBusy && allClear ? (
         <span style={{ fontSize: 13, fontWeight: 800, color: t.okColor }}>
-          {"✓ No spelling mistakes found"}
+          {"✓ No spelling or grammar mistakes found"}
         </span>
       ) : null}
       {spell.spellErr && !spellBusy ? (
@@ -238,6 +358,15 @@ export function SpellCheckButton({
       ) : null}
     </div>
   );
+}
+
+/** What the Fix button will actually do, in words, for its tooltip. */
+function grammarFixHint(g: GrammarMiss): string {
+  const was = g.text.replace(/\s+/g, " ");
+  const now = g.suggestion.replace(/\s+/g, " ");
+  if (g.suggestion === "") return `Remove "${was}"`;
+  if (g.suggestion.trim() === "") return "Correct the spacing";
+  return `Change "${was}" to "${now}"`;
 }
 
 /**
@@ -257,9 +386,10 @@ export function SpellCheckFindings({
   label?: string;
 }) {
   const t = dark ? DARK : LIGHT;
-  const { applySpellFix, ignoreSpellWord } = spell;
+  const { applySpellFix, applyGrammarFix, ignoreSpellWord } = spell;
   const list = field === "description" ? spell.spellDesc : spell.spellRem;
-  if (!list.length) return null;
+  const gram = field === "description" ? spell.grammarDesc : spell.grammarRem;
+  if (!list.length && !gram.length) return null;
   return (
     <div
       style={{
@@ -335,6 +465,32 @@ export function SpellCheckFindings({
             title="Not a mistake — stop flagging this word on this computer"
           >
             Ignore
+          </button>
+        </div>
+      ))}
+      {gram.map((g, i) => (
+        <div
+          key={`${g.rule}-${g.start}-${g.end}-${i}`}
+          style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}
+        >
+          <span style={{ fontWeight: 700, color: t.gramColor, fontSize: 13 }}>{g.message}</span>
+          <button
+            type="button"
+            onClick={() => applyGrammarFix(field, g)}
+            style={{
+              padding: "4px 10px",
+              borderRadius: 999,
+              border: `1px solid ${t.gramBorder}`,
+              background: t.gramBg,
+              color: t.gramBtnColor,
+              fontWeight: 800,
+              fontSize: 12,
+              cursor: "pointer",
+              marginLeft: "auto",
+            }}
+            title={grammarFixHint(g)}
+          >
+            {"Fix"}
           </button>
         </div>
       ))}
