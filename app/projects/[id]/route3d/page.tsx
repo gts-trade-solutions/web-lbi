@@ -128,6 +128,8 @@ import {
   SpellCheckButton,
   SpellCheckFindings,
 } from "../../../../components/SpellCheck";
+import { useTextFit, TextFitMeter, useFieldCap } from "../../../../components/TextFitMeter";
+import { composeObservation } from "../../../../lib/observationTemplates";
 
 // This screen stacks three full-screen layers, and they used to share the
 // highest z-index a browser accepts. That left no room above them for the
@@ -999,6 +1001,8 @@ export default function RouteMapPage() {
     if (!p || isShare) return;
     setEditErr(null);
     spell.resetSpellCheck();
+    obsCap.clearBlocked();
+    remCap.clearBlocked();
     setEdit({
       id: p.id,
       n: p.n,
@@ -1027,6 +1031,27 @@ export default function RouteMapPage() {
     setEditField("description"),
     edit?.remarks || "",
     setEditField("remarks")
+  );
+
+  // How much room the wording leaves for this point's photo, live - the same
+  // measurement the export uses. See components/TextFitMeter.tsx. The place
+  // name is not edited here, but it shares the table row, so it is read off
+  // the point itself and counted in.
+  const editLocation = points.find((p) => p.id === edit?.id)?.location || "";
+  const textFit = useTextFit({
+    observation: composeObservation(edit?.description || "", edit?.category || ""),
+    remarks: edit?.remarks || "",
+    location: editLocation,
+  });
+
+  // The boxes stop at the limit rather than letting the photo be pushed off
+  // the page; nothing already written is shortened, and deleting always
+  // works. See capCellText in lib/pointTextFit.ts.
+  const obsCap = useFieldCap("observation");
+  const remCap = useFieldCap("remarks");
+  const obsOverhead = Math.max(
+    0,
+    textFit.observation.chars - (edit?.description || "").length
   );
 
   const saveEdit = async () => {
@@ -2006,8 +2031,10 @@ export default function RouteMapPage() {
         // Above the lightbox (which sits at the maximum z-index), so Edit
         // opened from the photo view is not hidden behind it.
         <div
+          // No backdrop close: this is an edit form, and a stray click on
+          // the dark area used to throw away what had been typed. Cancel
+          // and the x button still close it.
           style={{ ...styles.modalOverlay, zIndex: Z_EDIT }}
-          onClick={() => (editBusy ? null : setEdit(null))}
         >
           <div
             style={{ ...styles.modalCard, maxWidth: 520 }}
@@ -2055,9 +2082,13 @@ export default function RouteMapPage() {
               value={edit.description}
               rows={3}
               placeholder="e.g. Width 5.5, height no restriction"
-              onChange={(e) => setEdit((d) => (d ? { ...d, description: e.target.value } : d))}
+              onChange={(e) => {
+                const text = obsCap.apply(edit?.description || "", e.target.value, obsOverhead);
+                setEdit((d) => (d ? { ...d, description: text } : d));
+              }}
               style={{ ...styles.modalInput, resize: "vertical", lineHeight: 1.45, fontFamily: "inherit" }}
             />
+            <TextFitMeter fit={textFit} field="observation" dark typedChars={(edit?.description || "").length} blocked={obsCap.blocked} />
             <SpellCheckFindings spell={spell} field="description" dark label="In Observation" />
 
             <label style={styles.modalLabel}>Remarks / Action</label>
@@ -2065,9 +2096,13 @@ export default function RouteMapPage() {
               value={edit.remarks}
               rows={2}
               placeholder="What needs doing at this point"
-              onChange={(e) => setEdit((d) => (d ? { ...d, remarks: e.target.value } : d))}
+              onChange={(e) => {
+                const text = remCap.apply(edit?.remarks || "", e.target.value);
+                setEdit((d) => (d ? { ...d, remarks: text } : d));
+              }}
               style={{ ...styles.modalInput, resize: "vertical", lineHeight: 1.45, fontFamily: "inherit" }}
             />
+            <TextFitMeter fit={textFit} field="remarks" dark typedChars={(edit?.remarks || "").length} blocked={remCap.blocked} />
             <SpellCheckFindings spell={spell} field="remarks" dark />
 
             <div style={{ marginTop: 12 }}>
@@ -2135,7 +2170,7 @@ export default function RouteMapPage() {
       )}
 
       {shareOpen && !isShare && (
-        <div style={styles.modalOverlay} onClick={resetShareDialog}>
+        <div style={styles.modalOverlay}>
           <div style={styles.modalCard} onClick={(e) => e.stopPropagation()}>
             <div style={styles.modalTitle}>🔗 Share animated report</div>
             {!shareLink ? (

@@ -25,6 +25,17 @@ import { fetchPhotoBlob, loadCanvasSafeImage } from "../../../lib/authedImage";
 import { replacePhotoImage } from "../../../lib/replacePhoto";
 import { photoThumbUrl, showOriginalInstead } from "../../../lib/photoThumb";
 import { findOverlongPoints, STD_PHOTO_H_IN } from "../../../lib/pointTextFit";
+import { useTextFit, TextFitMeter, useFieldCap } from "../../../components/TextFitMeter";
+import { pickStoredLocation } from "../../../lib/pointLocation";
+import {
+  pickLat as sharedPickLat,
+  pickLon as sharedPickLon,
+} from "../../../lib/pointCoords";
+import {
+  ownKm as sharedOwnKm,
+  formatKm,
+  haversineKm as sharedHaversineKm,
+} from "../../../lib/pointKm";
 import { composeObservation } from "../../../lib/observationTemplates";
 import { listWithNewPoint } from "../../../lib/insertPointLocally";
 import {
@@ -84,6 +95,8 @@ type ReportRow = {
   location_name?: string | null;
   /** Marked for the Summary report. Shared — everyone sees the same pins. */
   pinned?: number | boolean | null;
+  /** 1 = print no category drawing for this point (the category itself stays). */
+  hide_category_icon?: number | boolean | null;
 };
 
 type WatermarkOpts = { enabled: boolean; text: string };
@@ -103,6 +116,63 @@ type PreparedFile = { fileName: string; blob: Blob | null; downloadUrl?: string 
 // ========= ROUTE SURVEY TYPES =========
 type PresetMap = { id: string; label: string; src: string };
 type PickMode = "preset" | "upload";
+
+// Which way round a GA / diagram drawing prints in the Word report.
+// "landscape" lies flat across the page (the long-standing behaviour);
+// "portrait" stands upright, same height, in its true proportions instead
+// of being stretched sideways to fill the slot.
+type GaOrient = "landscape" | "portrait";
+
+// A picked diagram file is identified by name+size - the same key the
+// wizard's duplicate check uses - so its orientation answer stays attached
+// to the right drawing when another file is removed.
+const gaFileKey = (f: { name: string; size: number }) => `${f.name}__${f.size}`;
+
+// The landscape / portrait choice. Rendered as a plain function (not a
+// component) so React keeps the buttons mounted across re-renders.
+function renderGaOrientPicker(
+  value: GaOrient,
+  onChange: (next: GaOrient) => void,
+  idPrefix: string
+) {
+  const opts: { key: GaOrient; label: string }[] = [
+    { key: "landscape", label: "▭ Landscape" },
+    { key: "portrait", label: "▯ Portrait" },
+  ];
+  return (
+    <div style={{ display: "inline-flex", gap: 4 }} role="group" aria-label="Drawing orientation">
+      {opts.map((o) => {
+        const on = value === o.key;
+        return (
+          <button
+            key={`${idPrefix}-${o.key}`}
+            type="button"
+            aria-pressed={on}
+            onClick={() => onChange(o.key)}
+            title={
+              o.key === "landscape"
+                ? "Prints lying flat across the page"
+                : "Prints standing upright, in its true shape"
+            }
+            style={{
+              padding: "4px 10px",
+              borderRadius: 999,
+              border: on ? "1px solid #1570EF" : "1px solid #D0D5DD",
+              background: on ? "#EFF8FF" : "#FFFFFF",
+              color: on ? "#175CD3" : "#667085",
+              fontWeight: 900,
+              fontSize: 12,
+              cursor: "pointer",
+              whiteSpace: "nowrap",
+            }}
+          >
+            {o.label}
+          </button>
+        );
+      })}
+    </div>
+  );
+}
 
 // ========= LOCATIONS TABLE ROW (OPTIONAL) =========
 type RouteLocationRow = {
@@ -132,64 +202,40 @@ function reportHasDrawings(r: ReportRow): boolean {
 // The KM (chainage) stored ON this report (what the Word export prints when a
 // point has its own KM). Prefer `kms`, fall back to `km`. Returns NaN when the
 // point has no numeric KM of its own (then the export computes a cumulative one).
+// KM is decided in one place for the whole app - see lib/pointKm.ts - so the
+// grid, the Excel sheet and the Word report can never disagree about it.
 function ownKm(r: ReportRow): number {
-  const raw = r?.kms != null && String(r.kms).trim() !== "" ? r.kms
-    : r?.km != null && String(r.km).trim() !== "" ? r.km : null;
-  if (raw == null) return NaN;
-  const n = Number(raw);
-  return Number.isFinite(n) ? n : NaN;
+  return sharedOwnKm(r as unknown as Record<string, unknown>);
 }
 
-// KM shown in the grid. Adding distances in floating point produces values
-// like 0.41000000000000003 (0.19 + 0.22), which is what the raw number renders
-// as. Chainage is only meaningful to the metre, and the Word report already
-// prints 2 decimals, so show 2 here too.
-// The place name this point shows in the report's LOCATION cell. Mirrors
-// getExistingLocation() in lib/reenaTemplateExport.ts so the grid shows the
-// same text the document will. Empty means the export reverse-geocodes one.
-// KM as the export reads it: `kms` first, then `km` - either column may hold
-// it depending on where the point came from (mobile capture / import).
+/** This point's KM as text, blank when it has none of its own. */
 function rowKmText(r: ReportRow): string {
-  for (const c of [r.kms, r.km]) {
-    const s = String(c ?? "").trim();
-    if (s !== "") {
-      const n = Number(s);
-      return Number.isFinite(n) ? fmtKm(n) : s;
-    }
-  }
-  return "";
+  return formatKm(ownKm(r));
 }
 
 function rowLocation(r: ReportRow): string {
-  for (const c of [r.location, r.address, r.resolved_location, r.location_name]) {
-    const s = String(c ?? "").trim();
-    if (s) return s;
-  }
-  return "";
+  // One shared rule - see lib/pointLocation.ts. The grid, the Excel sheet and
+  // the Word report all used to decide this differently and disagree.
+  return pickStoredLocation(r as unknown as Record<string, unknown>);
 }
 
 function fmtKm(n: number): string {
-  return Number.isFinite(n) ? (Math.round(n * 100) / 100).toFixed(2) : "";
+  return formatKm(n);
 }
 
-// Great-circle distance in km (same formula the Word export uses for KM).
+// Great-circle distance in km - the one formula, shared with the export and
+// the Excel sheet so a measured chainage is identical in all three.
 function haversineKm(lat1: number, lon1: number, lat2: number, lon2: number): number {
-  const R = 6371;
-  const toRad = (d: number) => (d * Math.PI) / 180;
-  const dLat = toRad(lat2 - lat1);
-  const dLon = toRad(lon2 - lon1);
-  const a =
-    Math.sin(dLat / 2) ** 2 +
-    Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLon / 2) ** 2;
-  return 2 * R * Math.asin(Math.min(1, Math.sqrt(a)));
+  return sharedHaversineKm(lat1, lon1, lat2, lon2);
 }
+// One shared rule - see lib/pointCoords.ts. The grid used to read only two
+// columns, so a coordinate written by the NE upload into lat/ne_latitude was
+// blank here while the report and the spreadsheet both had it.
 function reportLat(r: ReportRow): number | null {
-  const v = r.latitude ?? r.loc_lat;
-  return v == null || !Number.isFinite(Number(v)) ? null : Number(v);
+  return sharedPickLat(r as unknown as Record<string, unknown>);
 }
 function reportLon(r: ReportRow): number | null {
-  const v = r.longitude ?? r.loc_lon;
-  return v == null || !Number.isFinite(Number(v)) ? null : Number(v);
+  return sharedPickLon(r as unknown as Record<string, unknown>);
 }
 
 // Scan points in display order and flag every point whose own KM is NOT greater
@@ -2922,6 +2968,7 @@ export default function ProjectReportsPage() {
     latitude: number | null;
     longitude: number | null;
     km: number | null;
+    hideCategoryIcon: boolean;
   }) => {
     if (!editReportRow) return;
     const reportId = editReportRow.id;
@@ -2956,6 +3003,9 @@ export default function ProjectReportsPage() {
         // export falls back to a computed cumulative distance.
         kms: finalKm,
         km: finalKm,
+        // 1 = this point prints no category drawing. The category itself is
+        // untouched, so the grid and the summary tables still use it.
+        hide_category_icon: payload.hideCategoryIcon ? 1 : 0,
       }),
     });
 
@@ -2975,6 +3025,7 @@ export default function ProjectReportsPage() {
               loc_lon: finalLon,
               kms: finalKm,
               km: finalKm,
+              hide_category_icon: payload.hideCategoryIcon ? 1 : 0,
             }
           : r
       )
@@ -3782,7 +3833,7 @@ export default function ProjectReportsPage() {
 
         {/* ✅ STAGE SUMMARY EDITOR MODAL */}
         {stageOpen && (
-          <div style={styles.modalOverlay} onMouseDown={() => !stageSaving && setStageOpen(false)}>
+          <div style={styles.modalOverlay}>
             <div
               style={{ ...styles.modalCard, width: "min(680px, 96vw)", maxHeight: "88vh", display: "grid", gap: 12, overflow: "hidden" }}
               onMouseDown={(e) => e.stopPropagation()}
@@ -3935,7 +3986,7 @@ export default function ProjectReportsPage() {
         )}
 
         {clientLogoOpen && (
-          <div style={styles.modalOverlay} onMouseDown={() => !clientLogoBusy && setClientLogoOpen(false)}>
+          <div style={styles.modalOverlay}>
             <div
               style={{ ...styles.modalCard, width: "min(520px, 96vw)" }}
               onMouseDown={(e) => e.stopPropagation()}
@@ -4029,7 +4080,7 @@ export default function ProjectReportsPage() {
 
         {/* ✅ GA CHOICE MODAL (Edit or Skip) */}
         {gaChoiceOpen && projectId && (
-          <div style={styles.modalOverlay} onMouseDown={() => setGaChoiceOpen(false)}>
+          <div style={styles.modalOverlay}>
             <div
               style={{ ...styles.modalCard, width: "min(560px, 96vw)" }}
               onMouseDown={(e) => e.stopPropagation()}
@@ -4093,7 +4144,7 @@ export default function ProjectReportsPage() {
 
         {/* ========= SHARE LINKS LIST MODAL ========= */}
         {shareLinksOpen && (
-          <div style={styles.modalOverlay} onMouseDown={() => setShareLinksOpen(false)}>
+          <div style={styles.modalOverlay}>
             <div
               style={{ ...styles.modalCard, width: "min(720px, 96vw)", maxHeight: "85vh", overflowY: "auto" }}
               onMouseDown={(e) => e.stopPropagation()}
@@ -4302,7 +4353,7 @@ export default function ProjectReportsPage() {
 
         {/* ========= EXPORT MODAL ========= */}
         {exportModalOpen && (
-          <div style={styles.modalOverlay} onMouseDown={() => setExportModalOpen(false)}>
+          <div style={styles.modalOverlay}>
             <div
               style={{ ...styles.modalCard, width: "min(720px, 96vw)" }}
               onMouseDown={(e) => e.stopPropagation()}
@@ -4608,7 +4659,7 @@ export default function ProjectReportsPage() {
 
         {/* ========= DOWNLOAD PROGRESS MODAL ========= */}
         {dlOpen && (
-          <div style={styles.modalOverlay} onMouseDown={() => (dlDone ? closeDl() : null)}>
+          <div style={styles.modalOverlay}>
             <div
               style={{ ...styles.modalCard, width: "min(640px, 96vw)" }}
               onMouseDown={(e) => e.stopPropagation()}
@@ -5145,7 +5196,7 @@ export default function ProjectReportsPage() {
                     >
                       {summaryBusy === "docx"
                         ? "Building…"
-                        : `📋 Summary report${pinnedCount ? ` (${pinnedCount} pinned)` : ""}`}
+                        : `📋 Summary report (Word)${pinnedCount ? ` — ${pinnedCount} pinned` : ""}`}
                     </button>
                     <button
                       type="button"
@@ -6025,6 +6076,26 @@ function InsertReportModal({
   // Same in-app spell check the Edit form has, so a NEW point can be checked too.
   const spell = useSpellCheck(description, setDescription, remarksAction, setRemarksAction);
 
+  // How much room this point's wording leaves for its photo, measured as it
+  // is typed. The report prints composeObservation(description, category) -
+  // the category sentence takes room on the page too, so it is measured.
+  const fitCategory =
+    category === "__custom__" ? customCategory.trim() || "Report" : category.trim() || "Report";
+  const textFit = useTextFit({
+    observation: composeObservation(description, fitCategory),
+    remarks: remarksAction,
+    location: "",
+  });
+
+  // The boxes stop accepting text at the limit rather than letting the photo
+  // be pushed off the page. Nothing already written is ever shortened, and
+  // deleting always works - see capCellText in lib/pointTextFit.ts.
+  const obsCap = useFieldCap("observation");
+  const remCap = useFieldCap("remarks");
+  // The category sentence the report prints above the wording takes room in
+  // the same cell, so it is held back from what may be typed.
+  const obsOverhead = Math.max(0, textFit.observation.chars - description.length);
+
   const addFiles = (list: FileList | null) => {
     if (!list?.length) return;
     const next = Array.from(list);
@@ -6056,7 +6127,7 @@ function InsertReportModal({
   };
 
   return (
-    <div style={styles.modalOverlay} onMouseDown={onClose}>
+    <div style={styles.modalOverlay}>
       <div
         style={{ ...styles.modalCard, width: "min(620px, 96vw)" }}
         onMouseDown={(e) => e.stopPropagation()}
@@ -6151,7 +6222,7 @@ function InsertReportModal({
           <div style={styles.routeLabel}>Description</div>
           <textarea
             value={description}
-            onChange={(e) => setDescription(e.target.value)}
+            onChange={(e) => setDescription(obsCap.apply(description, e.target.value, obsOverhead))}
             placeholder="Optional description..."
             spellCheck
             lang="en"
@@ -6167,6 +6238,7 @@ function InsertReportModal({
               resize: "vertical",
             }}
           />
+          <TextFitMeter fit={textFit} field="observation" typedChars={description.length} blocked={obsCap.blocked} />
           <SpellCheckButton spell={spell} />
           <SpellCheckFindings spell={spell} field="description" />
         </div>
@@ -6176,7 +6248,7 @@ function InsertReportModal({
           <div style={styles.routeLabel}>Remarks / Action</div>
           <textarea
             value={remarksAction}
-            onChange={(e) => setRemarksAction(e.target.value)}
+            onChange={(e) => setRemarksAction(remCap.apply(remarksAction, e.target.value))}
             placeholder="Type remarks / action"
             spellCheck
             lang="en"
@@ -6192,6 +6264,7 @@ function InsertReportModal({
               resize: "vertical",
             }}
           />
+          <TextFitMeter fit={textFit} field="remarks" typedChars={remarksAction.length} blocked={remCap.blocked} />
           <SpellCheckFindings spell={spell} field="remarks" />
         </div>
 
@@ -6353,7 +6426,7 @@ function CreateProjectFromSelectedModal({
   // ----- Success view -----
   if (done) {
     return (
-      <div style={styles.modalOverlay} onMouseDown={onClose}>
+      <div style={styles.modalOverlay}>
         <div
           style={{ ...styles.modalCard, width: "min(520px, 96vw)" }}
           onMouseDown={(e) => e.stopPropagation()}
@@ -6388,7 +6461,7 @@ function CreateProjectFromSelectedModal({
 
   // ----- Form view -----
   return (
-    <div style={styles.modalOverlay} onMouseDown={onClose}>
+    <div style={styles.modalOverlay}>
       <div
         style={{ ...styles.modalCard, width: "min(560px, 96vw)" }}
         onMouseDown={(e) => e.stopPropagation()}
@@ -6662,7 +6735,7 @@ function ReorderReportsModal({
   };
 
   return (
-    <div style={styles.modalOverlay} onMouseDown={onClose}>
+    <div style={styles.modalOverlay}>
       <div
         style={{ ...styles.modalCard, width: "min(640px, 96vw)", maxHeight: "90vh", display: "flex", flexDirection: "column" }}
         onMouseDown={(e) => e.stopPropagation()}
@@ -6818,6 +6891,7 @@ function EditReportModal({
     latitude: number | null;
     longitude: number | null;
     km: number | null;
+    hideCategoryIcon: boolean;
   }) => void | Promise<void>;
 }) {
   const initialCategory = (report.category || "").trim();
@@ -6831,6 +6905,10 @@ function EditReportModal({
   );
   const [description, setDescription] = useState(report.description || "");
   const [remarksAction, setRemarksAction] = useState(report.remarks_action || "");
+  // Off by default: nearly every point wants its category drawing.
+  const [hideCategoryIcon, setHideCategoryIcon] = useState(
+    Number(report.hide_category_icon ?? 0) === 1
+  );
   const [difficulty, setDifficulty] = useState<VehicleMovement>(normalizeVM(report.difficulty));
   const [saving, setSaving] = useState(false);
 
@@ -6838,6 +6916,25 @@ function EditReportModal({
   // The same hook the Add form and the Route map's Edit box use, so a
   // correction behaves the same wherever a point is written.
   const spell = useSpellCheck(description, setDescription, remarksAction, setRemarksAction);
+
+  // The live length meter under each box - see components/TextFitMeter.tsx.
+  // The LOCATION cell shares the row, so a long place name is counted in.
+  const fitCategory =
+    category === "__custom__" ? customCategory.trim() || "Report" : category.trim() || "Report";
+  const textFit = useTextFit({
+    observation: composeObservation(description, fitCategory),
+    remarks: remarksAction,
+    location: rowLocation(report),
+  });
+
+  // The boxes stop accepting text at the limit rather than letting the photo
+  // be pushed off the page. Nothing already written is ever shortened, and
+  // deleting always works - see capCellText in lib/pointTextFit.ts.
+  const obsCap = useFieldCap("observation");
+  const remCap = useFieldCap("remarks");
+  // The category sentence the report prints above the wording takes room in
+  // the same cell, so it is held back from what may be typed.
+  const obsOverhead = Math.max(0, textFit.observation.chars - description.length);
 
   // NE Coordinates (editable). Prefer latitude/longitude, fall back to loc_*.
   const initLat =
@@ -7097,6 +7194,7 @@ function EditReportModal({
         latitude: latTrim !== "" && Number.isFinite(latNum) ? latNum : null,
         longitude: lonTrim !== "" && Number.isFinite(lonNum) ? lonNum : null,
         km: finalKm,
+        hideCategoryIcon,
       });
     } finally {
       setSaving(false);
@@ -7104,7 +7202,7 @@ function EditReportModal({
   };
 
   return (
-    <div style={styles.modalOverlay} onMouseDown={onClose}>
+    <div style={styles.modalOverlay}>
       <div
         style={{ ...styles.modalCard, width: "min(620px, 96vw)" }}
         onMouseDown={(e) => e.stopPropagation()}
@@ -7169,6 +7267,31 @@ function EditReportModal({
               }}
             />
           </div>
+
+          {/* Some points are better off without the category drawing - the
+              symbol says nothing useful there, or it is the wrong picture
+              for what was actually seen. This hides it for THIS point only;
+              the category itself is kept, so the grid, the summary tables
+              and the sorting are all unaffected. */}
+          <label
+            style={{
+              display: "flex",
+              alignItems: "center",
+              gap: 8,
+              cursor: "pointer",
+              fontSize: 13,
+              fontWeight: 800,
+              color: "#475467",
+            }}
+          >
+            <input
+              type="checkbox"
+              checked={hideCategoryIcon}
+              onChange={(e) => setHideCategoryIcon(e.target.checked)}
+              style={{ width: 16, height: 16, cursor: "pointer" }}
+            />
+            Do not print the category symbol for this point
+          </label>
         </div>
 
         <div style={{ display: "grid", gap: 8 }}>
@@ -7221,7 +7344,7 @@ function EditReportModal({
           <div style={styles.routeLabel}>Description</div>
           <textarea
             value={description}
-            onChange={(e) => setDescription(e.target.value)}
+            onChange={(e) => setDescription(obsCap.apply(description, e.target.value, obsOverhead))}
             placeholder="Optional description..."
             spellCheck
             lang="en"
@@ -7237,6 +7360,7 @@ function EditReportModal({
               resize: "vertical",
             }}
           />
+          <TextFitMeter fit={textFit} field="observation" typedChars={description.length} blocked={obsCap.blocked} />
           <SpellCheckButton spell={spell} />
           <SpellCheckFindings spell={spell} field="description" />
         </div>
@@ -7245,7 +7369,7 @@ function EditReportModal({
           <div style={styles.routeLabel}>Remarks / Action</div>
           <textarea
             value={remarksAction}
-            onChange={(e) => setRemarksAction(e.target.value)}
+            onChange={(e) => setRemarksAction(remCap.apply(remarksAction, e.target.value))}
             placeholder="Type remarks / action"
             spellCheck
             lang="en"
@@ -7261,6 +7385,7 @@ function EditReportModal({
               resize: "vertical",
             }}
           />
+          <TextFitMeter fit={textFit} field="remarks" typedChars={remarksAction.length} blocked={remCap.blocked} />
           <SpellCheckFindings spell={spell} field="remarks" />
         </div>
 
@@ -7742,7 +7867,7 @@ function PhotoUploadModal({
   };
 
   return (
-    <div style={styles.modalOverlay} onMouseDown={onClose}>
+    <div style={styles.modalOverlay}>
       <div
         style={{ ...styles.modalCard, width: "min(760px, 96vw)" }}
         onMouseDown={(e) => e.stopPropagation()}
@@ -8507,6 +8632,14 @@ function RouteSetupModal({
   // Each GA file is tagged with the diagram slot it was added to, so each
   // diagram can be uploaded separately under its own heading.
   const [gaLabels, setGaLabels] = useState<string[]>([]);
+  // Which way round each drawing prints. Asked when the file is picked and
+  // pre-answered from the picture's own pixels, so the normal case needs no
+  // thought; the answer rides along to the Word export, which shapes that
+  // drawing to match instead of stretching it into the same wide box as
+  // every other diagram. Keyed by name+size (the same key the duplicate
+  // check uses) rather than by position, so removing a file can't shift
+  // everyone else's answer onto the wrong drawing.
+  const [gaOrients, setGaOrients] = useState<Record<string, GaOrient>>({});
   const gaInputRef = useRef<HTMLInputElement | null>(null);
   // Which diagram slot the next file picked belongs to.
   const pendingGaLabelRef = useRef<string>("Other");
@@ -8519,6 +8652,27 @@ function RouteSetupModal({
     }));
   }, [gaFiles]);
 
+  // Read the picture's real pixel size to answer the landscape/portrait
+  // question for the user. A PDF can't be measured until page 1 is
+  // converted at save time, so it starts as landscape for them to flip.
+  const detectGaOrientation = (file: File): Promise<GaOrient> =>
+    new Promise((resolve) => {
+      if (typeof window === "undefined" || isPdfFile(file)) {
+        resolve("landscape");
+        return;
+      }
+      const url = URL.createObjectURL(file);
+      const img = new window.Image();
+      const done = (orient: GaOrient) => {
+        URL.revokeObjectURL(url);
+        resolve(orient);
+      };
+      img.onload = () =>
+        done(img.naturalHeight > img.naturalWidth ? "portrait" : "landscape");
+      img.onerror = () => done("landscape");
+      img.src = url;
+    });
+
   const addGaFilesWithLabel = (files: FileList | null, label: string) => {
     if (!files?.length) return;
     const next = Array.from(files);
@@ -8527,6 +8681,22 @@ function RouteSetupModal({
     if (!filtered.length) return;
     setGaFiles((p) => [...p, ...filtered]);
     setGaLabels((p) => [...p, ...filtered.map(() => label)]);
+    setGaOrients((p) => {
+      const nextOrients = { ...p };
+      filtered.forEach((fl) => {
+        nextOrients[gaFileKey(fl)] = "landscape";
+      });
+      return nextOrients;
+    });
+    filtered.forEach((fl) => {
+      detectGaOrientation(fl)
+        .then((orient) =>
+          setGaOrients((p) => ({ ...p, [gaFileKey(fl)]: orient }))
+        )
+        .catch(() => {
+          /* keep landscape - the user can flip it */
+        });
+    });
   };
 
   const removeGaAt = (idx: number) => {
@@ -8539,10 +8709,21 @@ function RouteSetupModal({
   // from scratch. They are sent back on save (unless removed here), so the
   // server's replace-all write doesn't wipe them.
   const [existingGaImages, setExistingGaImages] = useState<
-    { file_url: string; file_name: string; mime_type: string; file_size: number | null }[]
+    {
+      file_url: string;
+      file_name: string;
+      mime_type: string;
+      file_size: number | null;
+      orientation: GaOrient;
+    }[]
   >([]);
   const removeExistingGaAt = (idx: number) =>
     setExistingGaImages((p) => p.filter((_, i) => i !== idx));
+  // Flip an already-saved diagram without having to upload it again.
+  const setExistingGaOrientAt = (idx: number, orientation: GaOrient) =>
+    setExistingGaImages((p) =>
+      p.map((x, i) => (i === idx ? { ...x, orientation } : x))
+    );
   // The route-page id discovered when loading existing GA (used so a save
   // targets the SAME page even when no pageId was passed into the editor).
   const [loadedPageId, setLoadedPageId] = useState<string | null>(null);
@@ -8762,6 +8943,9 @@ function RouteSetupModal({
               file_name: String(x?.file_name || ""),
               mime_type: String(x?.mime_type || ""),
               file_size: Number.isFinite(Number(x?.file_size)) ? Number(x?.file_size) : null,
+              orientation: (String(x?.orientation || "").trim().toLowerCase() === "portrait"
+                ? "portrait"
+                : "landscape") as GaOrient,
             }))
             .filter((x) => x.file_url)
         );
@@ -8992,6 +9176,7 @@ function RouteSetupModal({
           mimeType: ex.mime_type || "image/png",
           file_size: ex.file_size,
           fileSize: ex.file_size,
+          orientation: ex.orientation || "landscape",
         });
       }
       // Upload the diagrams in a stable slot order so the Word export shows
@@ -9042,6 +9227,7 @@ function RouteSetupModal({
           mimeType: storageFile.type || "image/png",
           file_size: storageFile.size || null,
           fileSize: storageFile.size || null,
+          orientation: gaOrients[gaFileKey(originalFile)] || "landscape",
         });
       }
 
@@ -9091,7 +9277,7 @@ function RouteSetupModal({
 
   // Use same overlay style as your page (NO change to existing styles object)
   return (
-    <div style={styles.modalOverlay} onMouseDown={onClose}>
+    <div style={styles.modalOverlay}>
       <div
         style={{ ...styles.modalCard, width: "min(920px, 96vw)", maxHeight: "92vh", overflow: "auto" as any }}
         onMouseDown={(e) => e.stopPropagation()}
@@ -9298,6 +9484,9 @@ function RouteSetupModal({
           <div style={styles.routeLabel}>Diagrams — upload each separately</div>
           <div style={styles.modalNote}>
             Upload each drawing under its own heading. At least one is required. Images or PDF.
+            Each drawing is marked <b>Landscape</b> or <b>Portrait</b> — guessed from the picture
+            itself, change it if the guess is wrong. Portrait drawings print standing upright in
+            their true shape instead of being stretched across the page.
           </div>
 
           <input
@@ -9341,10 +9530,16 @@ function RouteSetupModal({
                           key={`${f.name}-${i}`}
                           style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10, fontSize: 13, fontWeight: 800, color: "#344054" }}
                         >
-                          <span style={{ minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                          <span style={{ minWidth: 0, flex: 1, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
                             {isPdfFile(f) ? "📄 " : "🖼 "}
                             {f.name}
                           </span>
+                          {renderGaOrientPicker(
+                            gaOrients[gaFileKey(f)] || "landscape",
+                            (next) =>
+                              setGaOrients((p) => ({ ...p, [gaFileKey(f)]: next })),
+                            `new-${i}`
+                          )}
                           <button
                             type="button"
                             onClick={() => removeGaAt(i)}
@@ -9383,6 +9578,13 @@ function RouteSetupModal({
                       >
                         Remove
                       </button>
+                    </div>
+                    <div style={{ marginTop: 8 }}>
+                      {renderGaOrientPicker(
+                        img.orientation || "landscape",
+                        (next) => setExistingGaOrientAt(idx, next),
+                        `saved-${idx}`
+                      )}
                     </div>
                     {/\.(png|jpe?g|webp|gif)(\?|$)/i.test(img.file_url) && (
                       <div style={{ marginTop: 10, borderRadius: 14, overflow: "hidden", border: "1px solid #EAECF0" }}>
@@ -10079,7 +10281,7 @@ function ManualPointsModal({
   };
 
   return (
-    <div style={styles.modalOverlay} onMouseDown={onClose}>
+    <div style={styles.modalOverlay}>
       <div
         style={{ ...styles.modalCard, width: "min(720px, 96vw)" }}
         onMouseDown={(e) => e.stopPropagation()}
