@@ -50,9 +50,32 @@ function buildCopyInsert(
   for (const col of cols) {
     if (skip.has(col)) continue;
 
-    if (col === "created_at" || col === "updated_at") {
+    // updated_at is about this copy, so it starts now.
+    if (col === "updated_at") {
       keys.push(col);
       placeholders.push("NOW()");
+      continue;
+    }
+
+    // created_at is the POINT'S OWN date - the day it was surveyed, or the
+    // date typed at import - and it is what the Created column shows.
+    // Stamping NOW() here made every point in the new project carry the
+    // moment the project was created from the selection, so a survey done
+    // in March and an old report imported from last year both read as
+    // today. The combine keeps it for the same reason (see
+    // app/api/projects/combine/route.ts). A row with no date of its own
+    // still gets today's.
+    if (col === "created_at") {
+      keys.push(col);
+      const own = Object.prototype.hasOwnProperty.call(overrides, col)
+        ? overrides[col]
+        : sourceRow[col];
+      if (own === null || typeof own === "undefined") {
+        placeholders.push("NOW()");
+      } else {
+        placeholders.push("?");
+        values.push(own);
+      }
       continue;
     }
 
@@ -149,12 +172,33 @@ export async function POST(request: Request) {
       pValues
     );
 
-    // Preserve the order the caller selected them in.
-    const orderIndex = new Map(reportIds.map((id, i) => [id, i]));
-    sourceReports.sort(
-      (a, b) =>
-        (orderIndex.get(String(a.id)) ?? 0) - (orderIndex.get(String(b.id)) ?? 0)
-    );
+    // Always copy the points in ascending route order (point 1 first),
+    // whatever order the grid happened to be showing when they were picked.
+    // The caller sends the ids in display order, so sorting the grid
+    // newest-first used to be copied literally and the new project started
+    // at the last point of the route. Same rule as the coordinates export.
+    // A blank key sorts FIRST, because that is what MySQL's "ORDER BY
+    // sort_order ASC" does and therefore what the grid itself shows.
+    const bySortOrder = (v: unknown): number => {
+      if (v === null || typeof v === "undefined" || v === "") return Number.NEGATIVE_INFINITY;
+      const n = Number(v);
+      return Number.isFinite(n) ? n : Number.NEGATIVE_INFINITY;
+    };
+    const byCreatedAt = (v: unknown): number => {
+      if (v instanceof Date) return v.getTime();
+      if (v === null || typeof v === "undefined" || v === "") return Number.NEGATIVE_INFINITY;
+      const t = Date.parse(String(v));
+      return Number.isFinite(t) ? t : Number.NEGATIVE_INFINITY;
+    };
+    sourceReports.sort((a, b) => {
+      const sa = bySortOrder(a.sort_order);
+      const sb = bySortOrder(b.sort_order);
+      if (sa !== sb) return sa < sb ? -1 : 1;
+      const ca = byCreatedAt(a.created_at);
+      const cb = byCreatedAt(b.created_at);
+      if (ca !== cb) return ca < cb ? -1 : 1;
+      return String(a.id).localeCompare(String(b.id));
+    });
 
     let reportsCopied = 0;
     let photosCopied = 0;
