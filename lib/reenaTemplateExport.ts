@@ -12,6 +12,12 @@ import { formatNeLat, formatNeLon } from "./coordFormat";
 import { getCategoryDisplayName, normalizeCategory, type StageSummaryRow } from "./categoryDisplay";
 import { STANDARD_HINDRANCE_ROWS, STANDARD_HINDRANCE_CONSIDERATIONS, buildStandardConclusionHtml } from "./standardReportText";
 import { findPhotoEdgeTrim } from "./photoEdgeTrim";
+import {
+  pickStoredLocation,
+  hasNonLatinScript as sharedHasNonLatinScript,
+} from "./pointLocation";
+import { ownKm as sharedOwnKm } from "./pointKm";
+import { pickLat, pickLon as pickLng } from "./pointCoords";
 
 // docxtemplater-image-module-free has no TypeScript types shipped.
 // eslint-disable-next-line @typescript-eslint/no-var-requires
@@ -864,6 +870,72 @@ async function renderLocationQrPng(
   }
 }
 
+/**
+ * The diagonal watermark drawn across a photo, as an SVG sized to the photo
+ * it will sit on. Returns null when the photo is too small to carry it.
+ *
+ * Split out of optimizeDocxImage so the watermark can be composited in the
+ * SAME sharp pass as the resize. It used to be stamped onto an
+ * ALREADY-ENCODED JPEG and the result encoded again, so every watermarked
+ * photo carried a second generation of JPEG loss - the +8 quality bump that
+ * used to sit on the re-encode was an attempt to hide it.
+ */
+function buildPhotoWatermarkSvg(w: number, h: number, text: string): Buffer | null {
+  if (!(w > 50 && h > 50) || !text) return null;
+  const escSvg = (v: string) =>
+    v
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+  const diagLen = Math.sqrt(w * w + h * h);
+  // Fit the text along ~88% of the diagonal; clamps keep short texts
+  // from turning huge and long project names readable.
+  const fontSize = Math.max(
+    14,
+    Math.min(h / 5, (diagLen * 0.88) / Math.max(6, text.length * 0.56))
+  );
+  const angle = (-Math.atan2(h, w) * 180) / Math.PI; // along the diagonal
+  const svg =
+    `<svg xmlns="http://www.w3.org/2000/svg" width="${w}" height="${h}">` +
+    `<text x="${w / 2}" y="${h / 2}" transform="rotate(${angle.toFixed(1)} ${w / 2} ${h / 2})"` +
+    ` text-anchor="middle" dominant-baseline="middle"` +
+    ` font-family="Arial, Helvetica, sans-serif" font-weight="700" font-size="${fontSize.toFixed(0)}"` +
+    ` fill="#FFFFFF" fill-opacity="0.38" stroke="#000000" stroke-opacity="0.22"` +
+    ` stroke-width="${Math.max(1, fontSize / 26).toFixed(1)}">` +
+    escSvg(text) +
+    `</text></svg>`;
+  return Buffer.from(svg);
+}
+
+// The size a photo will come out at once it has been turned upright, edge-
+// trimmed and fitted inside the target box - worked out WITHOUT decoding the
+// pixels, so the watermark can be built before the single encode. Floors the
+// result: an overlay a pixel LARGER than the photo makes sharp refuse the
+// composite, one a pixel smaller is centred and invisible.
+function predictResizedSize(
+  meta: { width?: number; height?: number; orientation?: number },
+  edgeTrim: { width: number; height: number } | null,
+  box: { width: number; height: number }
+): { width: number; height: number } | null {
+  let w = Number(meta.width) || 0;
+  let h = Number(meta.height) || 0;
+  // EXIF orientations 5-8 turn the photo a quarter turn; .rotate() applies
+  // that before the resize, so measure the upright photo.
+  if (Number(meta.orientation) >= 5) {
+    const t = w; w = h; h = t;
+  }
+  if (edgeTrim) {
+    w = Number(edgeTrim.width) || 0;
+    h = Number(edgeTrim.height) || 0;
+  }
+  if (w < 2 || h < 2) return null;
+  // fit:inside with withoutEnlargement - never scales up.
+  const scale = Math.min(box.width / w, box.height / h, 1);
+  const out = { width: Math.floor(w * scale), height: Math.floor(h * scale) };
+  return out.width > 1 && out.height > 1 ? out : null;
+}
+
 async function optimizeDocxImage(
   input: Buffer,
   type: "observation" | "routeMap" | "gaDrawing" | "category",
@@ -923,77 +995,95 @@ async function optimizeDocxImage(
       // encoded exactly once, losing no quality and keeping its profile.
       if (edgeTrim) photoPipe = photoPipe.extract(edgeTrim);
 
-      optimized = await photoPipe
-        .resize({
-          width: OBS_PHOTO_TARGET.width,
-          height: OBS_PHOTO_TARGET.height,
-          fit: "inside",
-          withoutEnlargement: true,
-        })
-        .jpeg({
-          quality: OBS_PHOTO_TARGET.quality,
-          // 4:4:4 keeps COLOURED drawings crisp — arrows/lines and small text
-          // (e.g. a yellow "H 9m") drawn on the photo. The default 4:2:0
-          // subsamples colour and makes those edges blur/bleed.
-          chromaSubsampling: "4:4:4",
-          mozjpeg: true,
-        })
-        .toBuffer();
-
-      // Burn the watermark text diagonally across the photo pixels so a photo
-      // extracted from the .docx still carries it. (The scan-for-location QR
-      // lives in the LOCATION cell only — the client did not want it over the
-      // photo, 2026-11-25.)
+      // The watermark is built BEFORE the encode and composited in the same
+      // pass, so the photo is turned into a JPEG exactly once. It used to be
+      // stamped onto a finished JPEG and encoded a second time, and that
+      // second generation of loss is what made watermarked photos look
+      // softer and blockier than the originals.
       const wantsWatermark =
         type === "observation" && key.startsWith("photo_") && !!PHOTO_WATERMARK_TEXT;
+      let wmSvg: Buffer | null = null;
       if (wantsWatermark) {
         try {
-          const meta = await sharp(optimized).metadata();
-          const w = meta.width || 0;
-          const h = meta.height || 0;
-          const layers: Array<Record<string, unknown>> = [];
-          if (w > 50 && h > 50 && wantsWatermark) {
-            const text = PHOTO_WATERMARK_TEXT;
-            const escSvg = (s: string) =>
-              s
-                .replace(/&/g, "&amp;")
-                .replace(/</g, "&lt;")
-                .replace(/>/g, "&gt;")
-                .replace(/"/g, "&quot;");
-            const diagLen = Math.sqrt(w * w + h * h);
-            // Fit the text along ~88% of the diagonal; clamps keep short texts
-            // from turning huge and long project names readable.
-            const fontSize = Math.max(
-              14,
-              Math.min(h / 5, (diagLen * 0.88) / Math.max(6, text.length * 0.56))
-            );
-            const angle = (-Math.atan2(h, w) * 180) / Math.PI; // along the diagonal
-            const svg =
-              `<svg xmlns="http://www.w3.org/2000/svg" width="${w}" height="${h}">` +
-              `<text x="${w / 2}" y="${h / 2}" transform="rotate(${angle.toFixed(1)} ${w / 2} ${h / 2})"` +
-              ` text-anchor="middle" dominant-baseline="middle"` +
-              ` font-family="Arial, Helvetica, sans-serif" font-weight="700" font-size="${fontSize.toFixed(0)}"` +
-              ` fill="#FFFFFF" fill-opacity="0.38" stroke="#000000" stroke-opacity="0.22"` +
-              ` stroke-width="${Math.max(1, fontSize / 26).toFixed(1)}">` +
-              escSvg(text) +
-              `</text></svg>`;
-            layers.push({ input: Buffer.from(svg) });
-          }
-          if (layers.length > 0) {
-            optimized = await sharp(optimized)
-              .keepIccProfile()
-              .composite(layers as any)
-              // Slightly higher quality on the re-encode to limit the
-              // second-generation JPEG loss.
-              .jpeg({
-                quality: Math.min(92, OBS_PHOTO_TARGET.quality + 8),
-                chromaSubsampling: "4:4:4",
-                mozjpeg: true,
-              })
-              .toBuffer();
+          const meta = await sharp(input).metadata();
+          const outSize = predictResizedSize(meta, edgeTrim, {
+            width: OBS_PHOTO_TARGET.width,
+            height: OBS_PHOTO_TARGET.height,
+          });
+          if (outSize) {
+            wmSvg = buildPhotoWatermarkSvg(outSize.width, outSize.height, PHOTO_WATERMARK_TEXT);
           }
         } catch (wmErr) {
-          console.warn("[photo watermark] overlay failed - photo left unstamped:", wmErr);
+          console.warn("[photo watermark] could not measure the photo:", wmErr);
+          wmSvg = null;
+        }
+      }
+
+      const encodeOpts = {
+        quality: OBS_PHOTO_TARGET.quality,
+        // 4:4:4 keeps COLOURED drawings crisp - arrows/lines and small text
+        // (e.g. a yellow "H 9m") drawn on the photo. The default 4:2:0
+        // subsamples colour and makes those edges blur/bleed.
+        chromaSubsampling: "4:4:4" as const,
+        mozjpeg: true,
+      };
+      const resized = photoPipe.resize({
+        width: OBS_PHOTO_TARGET.width,
+        height: OBS_PHOTO_TARGET.height,
+        fit: "inside" as const,
+        withoutEnlargement: true,
+      });
+
+      let stampedInOnePass = false;
+      if (wmSvg) {
+        try {
+          // gravity centre absorbs the pixel or two the predicted size can be
+          // out by, so a rounding difference can never fail the composite.
+          optimized = await resized
+            .composite([{ input: wmSvg, gravity: "centre" }])
+            .jpeg(encodeOpts)
+            .toBuffer();
+          stampedInOnePass = true;
+        } catch (wmErr) {
+          console.warn(
+            "[photo watermark] single-pass stamp failed - falling back to the two-pass stamp:",
+            wmErr
+          );
+          stampedInOnePass = false;
+        }
+      }
+
+      if (!stampedInOnePass) {
+        optimized = await photoPipe
+          .resize({
+            width: OBS_PHOTO_TARGET.width,
+            height: OBS_PHOTO_TARGET.height,
+            fit: "inside",
+            withoutEnlargement: true,
+          })
+          .jpeg(encodeOpts)
+          .toBuffer();
+
+        // Fallback only: stamp the finished JPEG and re-encode. A little
+        // higher quality to limit the second-generation loss.
+        if (wantsWatermark) {
+          try {
+            const meta = await sharp(optimized).metadata();
+            const layer = buildPhotoWatermarkSvg(
+              meta.width || 0,
+              meta.height || 0,
+              PHOTO_WATERMARK_TEXT
+            );
+            if (layer) {
+              optimized = await sharp(optimized)
+                .keepIccProfile()
+                .composite([{ input: layer }])
+                .jpeg({ ...encodeOpts, quality: Math.min(92, OBS_PHOTO_TARGET.quality + 8) })
+                .toBuffer();
+            }
+          } catch (wmErr) {
+            console.warn("[photo watermark] overlay failed - photo left unstamped:", wmErr);
+          }
         }
       }
     }
@@ -1161,6 +1251,20 @@ const TEMPLATE_PATH = path.join(process.cwd(), "templates", "reena-all-template.
 const ROUTE_MAP_SIZE: [number, number] = [1248, 672];
 const GA_DRAWING_SIZE: [number, number] = [1142, 775];
 
+// The box the DRAWING ITSELF may fill inside that frame. The Diagrams step
+// asks which way round each drawing is when the file is picked:
+//   landscape -> it may use the whole frame (11.9in x 8.1in)
+//   portrait  -> it stands upright, same height, A-series width (5.7in x 8.1in)
+// The FRAME never changes size, whatever the answer. Four later passes in
+// this file find the GA paragraph by its drawing width (title injection,
+// gap removal, same-page bind, extra-page insertion), so a portrait drawing
+// is centred on a white frame-sized canvas rather than given a narrow
+// frame of its own.
+const GA_PORTRAIT_BOX: [number, number] = [548, 775]; // 775 / sqrt(2)
+// Biggest canvas we will build for one diagram, in pixels across. Stops a
+// 6000px drawing turning into a canvas that makes the .docx huge.
+const GA_CANVAS_MAX_W = 2400;
+
 /**
  * "ROUTE SURVEY KEY POINTS" page (the START ▶ ①..N ▶ DESTINATION snake drawn
  * under the route map). Turned OFF on 2026-11-24 — the client doesn't want
@@ -1224,6 +1328,84 @@ async function compositeImagesGrid(
     return null;
   }
 }
+/**
+ * Fit ONE GA drawing into the GA frame WITHOUT stretching it.
+ *
+ * The template embeds the drawing at a fixed 1142x775 extent with
+ * <a:stretch>, so Word squeezes whatever it is given into that wide shape -
+ * a portrait drawing came out squashed. This pre-renders the drawing onto a
+ * white canvas of the frame's own shape, scaled to fit its box and centred,
+ * so Word's stretch becomes a no-op and the drawing keeps its true
+ * proportions. The page stays landscape; a portrait drawing simply stands
+ * upright in the middle of it, as tall as a landscape one.
+ *
+ * Never enlarges past the drawing's own resolution. Returns the input
+ * untouched if sharp is missing or anything throws - a diagram must never
+ * disappear from a report over this.
+ */
+async function letterboxGaDrawing(
+  input: Buffer,
+  orientation: "landscape" | "portrait"
+): Promise<Buffer> {
+  const sharpLib = getSharp();
+  if (!sharpLib || !input || !Buffer.isBuffer(input) || input.length === 0) return input;
+  try {
+    const meta = await sharpLib(input).metadata();
+    let srcW = Number(meta.width) || 0;
+    let srcH = Number(meta.height) || 0;
+    // EXIF orientations 5-8 turn the picture a quarter turn, and .rotate()
+    // below applies that, so measure the UPRIGHT drawing.
+    if (Number(meta.orientation) >= 5) {
+      const t = srcW; srcW = srcH; srcH = t;
+    }
+    if (srcW < 2 || srcH < 2) return input;
+
+    const [FW, FH] = GA_DRAWING_SIZE;
+    const [BW, BH] = orientation === "portrait" ? GA_PORTRAIT_BOX : GA_DRAWING_SIZE;
+
+    // Frame units per source pixel - how much of the frame one pixel covers
+    // once the drawing is scaled to fit its box.
+    const fit = Math.min(BW / srcW, BH / srcH);
+    if (!Number.isFinite(fit) || fit <= 0) return input;
+    // Canvas pixels per frame unit. 1 / fit keeps the drawing at its own
+    // resolution (no enlarging, no softening); the cap stops a very large
+    // drawing building a canvas that bloats the file.
+    const ppu = Math.min(1 / fit, GA_CANVAS_MAX_W / FW);
+    const canvasW = Math.max(8, Math.round(FW * ppu));
+    const canvasH = Math.max(8, Math.round(FH * ppu));
+    const drawW = Math.max(1, Math.min(canvasW, Math.round(srcW * fit * ppu)));
+    const drawH = Math.max(1, Math.min(canvasH, Math.round(srcH * fit * ppu)));
+
+    const scaled = await sharpLib(input)
+      .rotate()
+      .resize(drawW, drawH, { fit: "inside" })
+      .toBuffer();
+    const scaledMeta = await sharpLib(scaled).metadata();
+    const sw = Math.min(canvasW, Number(scaledMeta.width) || drawW);
+    const sh = Math.min(canvasH, Number(scaledMeta.height) || drawH);
+    return await sharpLib({
+      create: {
+        width: canvasW,
+        height: canvasH,
+        channels: 3,
+        background: { r: 255, g: 255, b: 255 },
+      },
+    })
+      .composite([
+        {
+          input: scaled,
+          left: Math.max(0, Math.round((canvasW - sw) / 2)),
+          top: Math.max(0, Math.round((canvasH - sh) / 2)),
+        },
+      ])
+      .jpeg({ quality: 90, chromaSubsampling: "4:4:4", mozjpeg: true })
+      .toBuffer();
+  } catch (e) {
+    console.warn("[export] GA letterbox failed - using the drawing as-is:", (e as Error).message);
+    return input;
+  }
+}
+
 // Observation photo size for a point with a SINGLE photo — it renders BIG at
 // this one size (9.4" × 6.6" / 900 × 636 px), filling the width under its
 // observation table on the same landscape-A3 page. A point with 2+ photos is
@@ -1361,6 +1543,85 @@ function normalizeS3Url(raw: string | null | undefined): string | null {
 const RETRYABLE: unique symbol = Symbol("retryable-image-fetch");
 type ImageFetchResult = { buffer: Buffer; contentType: string; url: string } | null | typeof RETRYABLE;
 const sleepMs = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+
+/**
+ * A download queue for report photos.
+ *
+ * The export walks the points in order and used to download each point's
+ * photo only when it reached that point, so the whole phase was one long
+ * wait on the network: measured on a 547-point report, 1.5-2.7 SECONDS a
+ * point, most of it idle. The phase ran out of time partway and every point
+ * after it printed "Photo not available".
+ *
+ * The queue keeps a few downloads running at once and starts the next one
+ * the moment one finishes, so the network is never idle. Points are still
+ * rendered strictly in order - only the waiting is overlapped - and a photo
+ * is downloaded at most once however many points ask for it.
+ */
+function createPhotoQueue(lanes: number) {
+  type Pending = Promise<{ buffer: Buffer; contentType: string; url: string } | null>;
+  const started = new Map<string, Pending>();
+  let active = 0;
+  const waiting: Array<() => void> = [];
+
+  // Take a lane, waiting for one to free up if all are busy.
+  const takeLane = () =>
+    new Promise<void>((resolve) => {
+      const run = () => {
+        if (active < lanes) {
+          active += 1;
+          resolve();
+        } else {
+          waiting.push(run);
+        }
+      };
+      run();
+    });
+  const freeLane = () => {
+    active -= 1;
+    const next = waiting.shift();
+    if (next) next();
+  };
+
+  const start = (url: string, label: string): Pending => {
+    const already = started.get(url);
+    if (already) return already;
+    const job: Pending = (async () => {
+      await takeLane();
+      try {
+        return await fetchImageBuffer(url, label);
+      } catch {
+        // A thrown fetch must not reject the queue entry: the caller treats
+        // null as "no photo" and records its own reason.
+        return null;
+      } finally {
+        freeLane();
+      }
+    })();
+    started.set(url, job);
+    return job;
+  };
+
+  return {
+    /** Begin downloading now, to be collected later. Safe to call twice. */
+    queue(url: string, label: string): void {
+      void start(url, label);
+    },
+    /**
+     * The photo for this url - already downloaded, still downloading, or
+     * started now. Dropped from the queue once collected so the buffers of
+     * points already rendered do not pile up in memory.
+     */
+    collect(url: string, label: string): Pending {
+      const job = start(url, label);
+      started.delete(url);
+      return job;
+    },
+    waitingCount(): number {
+      return started.size;
+    },
+  };
+}
 
 async function fetchImageBuffer(
   url: string,
@@ -3403,20 +3664,8 @@ function resolveImageUrl(row: Row | null | undefined, urlCol: string, keyCol: st
 // Number(""), and Number(" ") all equal 0 (a finite value). Without this guard
 // a report with no GPS would be read as coordinate (0,0), injecting a ~8,600 km
 // phantom leg into the cumulative KM column and printing a fake "N0 0.000".
-function firstFiniteCoord(candidates: unknown[]): number | null {
-  for (const c of candidates) {
-    if (c === null || typeof c === "undefined" || String(c).trim() === "") continue;
-    const n = Number(c);
-    if (Number.isFinite(n)) return n;
-  }
-  return null;
-}
-function pickLat(r: Row): number | null {
-  return firstFiniteCoord([r.latitude, r.lat, r.ne_latitude, r.ne_lat, r.loc_lat]);
-}
-function pickLng(r: Row): number | null {
-  return firstFiniteCoord([r.longitude, r.lng, r.ne_longitude, r.ne_lng, r.lon, r.loc_lon]);
-}
+// The coordinate columns are read in one place for the whole app - see
+// lib/pointCoords.ts - so the grid, this file and the Excel sheet agree.
 
 /**
  * Great-circle distance between two lat/lng points, in kilometres.
@@ -3490,36 +3739,22 @@ async function ensureResolvedLocationColumn() {
  * Pick the first non-empty stored location string from a report row.
  */
 function getExistingLocation(r: Row): string | null {
-  const candidates = [
-    r.location,
-    r.address,
-    r.resolved_location,
-    r.location_name,
-    r.location_text,
-    r.place,
-    r.landmark,
-    r.loc_text,
-  ];
-  for (const c of candidates) {
-    if (c === null || typeof c === "undefined") continue;
-    const s = String(c).trim();
-    // Skip a name written in a non-Latin script (e.g. imported Hindi) so the
-    // resolver reverse-geocodes an English one and caches it in
-    // resolved_location (a later candidate, which IS returned once in Latin).
-    if (s && !hasNonLatinScript(s)) return s;
-  }
-  return null;
+  // One shared rule - see lib/pointLocation.ts - so the report, the points
+  // grid and the Excel sheet never print three different places for one
+  // point. A name a person typed wins; resolved_location, the export's own
+  // reverse-geocode cache, is the last resort and never an override.
+  //
+  // null (not "") means "nothing stored": the caller then works a name out
+  // from the GPS coordinate and saves it, after which all three agree.
+  const stored = pickStoredLocation(r as unknown as Record<string, unknown>);
+  return stored ? stored : null;
 }
 
 /**
- * True when a place name contains a non-Latin (Indian-language) script, e.g.
- * Devanagari "गोसाईगंज". Imported reports sometimes carry the place name in the
- * local script; the export re-geocodes those in English instead of printing the
- * Hindi/regional text. Covers Devanagari..Sinhala (U+0900–U+0DFF).
+ * Re-exported from lib/pointLocation.ts so this file, the points grid and the
+ * Excel sheet all judge a non-Latin place name the same way.
  */
-function hasNonLatinScript(s: string | null | undefined): boolean {
-  return /[ऀ-෿]/.test(String(s || ""));
-}
+const hasNonLatinScript = sharedHasNonLatinScript;
 
 /**
  * In-memory cache of reverse-geocode results, keyed by coordinate
@@ -4613,23 +4848,33 @@ export async function generateReenaDocx(options: ExportOptions): Promise<ExportR
   // export can print every diagram under its OWN heading (GA DRAWING WITHOUT
   // LOAD / WITH LOAD / TURNING CIRCLE / STABILITY) instead of stacking them.
   let gaImageNames: string[] = [];
+  // Which way round each diagram prints, answered in the Diagrams step when
+  // the file was picked. Blank/absent = landscape, which is how every
+  // diagram saved before this option behaved.
+  let gaImageOrients: ("landscape" | "portrait")[] = [];
+  const readOrient = (v: unknown): "landscape" | "portrait" =>
+    String(v ?? "").trim().toLowerCase() === "portrait" ? "portrait" : "landscape";
   if (includeGa) {
     const gaPageId = String(routePageRow?.id || "").trim();
     // 1) The GA images on the route page (the expected place).
     if (gaPageId) {
       try {
+        // SELECT * so the orientation column comes along when it exists and
+        // nothing breaks on a database that has not grown it yet.
         const imgRows = await safeQuery(
-          "SELECT file_url, file_name FROM project_route_page_images WHERE project_id = ? AND project_page_id = ? ORDER BY created_at ASC",
+          "SELECT * FROM project_route_page_images WHERE project_id = ? AND project_page_id = ? ORDER BY created_at ASC",
           [projectId, gaPageId]
         );
         const pairs = imgRows
           .map((x) => ({
             url: String((x as Row).file_url || "").trim(),
             name: String((x as Row).file_name || "").trim(),
+            orient: readOrient((x as Row).orientation),
           }))
           .filter((p) => p.url);
         gaImageUrls = pairs.map((p) => p.url);
         gaImageNames = pairs.map((p) => p.name);
+        gaImageOrients = pairs.map((p) => p.orient);
       } catch (err) {
         console.error("[export actual] ga images (page) query failed:", err);
       }
@@ -4641,19 +4886,24 @@ export async function generateReenaDocx(options: ExportOptions): Promise<ExportR
     if (!gaImageUrls.length) {
       try {
         const imgRows = await safeQuery(
-          "SELECT file_url, file_name FROM project_route_page_images WHERE project_id = ? ORDER BY created_at ASC",
+          "SELECT * FROM project_route_page_images WHERE project_id = ? ORDER BY created_at ASC",
           [projectId]
         );
         const seen = new Set<string>();
-        const pairs: { url: string; name: string }[] = [];
+        const pairs: { url: string; name: string; orient: "landscape" | "portrait" }[] = [];
         for (const x of imgRows) {
           const url = String((x as Row).file_url || "").trim();
           if (!url || seen.has(url)) continue;
           seen.add(url);
-          pairs.push({ url, name: String((x as Row).file_name || "").trim() });
+          pairs.push({
+            url,
+            name: String((x as Row).file_name || "").trim(),
+            orient: readOrient((x as Row).orientation),
+          });
         }
         gaImageUrls = pairs.map((p) => p.url);
         gaImageNames = pairs.map((p) => p.name);
+        gaImageOrients = pairs.map((p) => p.orient);
       } catch (err) {
         console.error("[export actual] ga images (project) query failed:", err);
       }
@@ -4662,6 +4912,7 @@ export async function generateReenaDocx(options: ExportOptions): Promise<ExportR
     if (!gaImageUrls.length && gaImageUrl) {
       gaImageUrls = [gaImageUrl];
       gaImageNames = [""];
+      gaImageOrients = ["landscape"];
     }
 
     // Print the diagrams in the order the Diagrams step LISTS them, not the
@@ -4680,7 +4931,12 @@ export async function generateReenaDocx(options: ExportOptions): Promise<ExportR
         return at === -1 ? GA_SLOT_PRINT_ORDER.length : at;
       };
       const ordered = gaImageUrls
-        .map((url, i) => ({ url, name: gaImageNames[i] || "", i }))
+        .map((url, i) => ({
+          url,
+          name: gaImageNames[i] || "",
+          orient: gaImageOrients[i] || "landscape",
+          i,
+        }))
         .sort((a, b) => {
           const ra = slotRank(a.name);
           const rb = slotRank(b.name);
@@ -4690,6 +4946,7 @@ export async function generateReenaDocx(options: ExportOptions): Promise<ExportR
       const changed = ordered.some((x, i) => x.i !== i);
       gaImageUrls = ordered.map((x) => x.url);
       gaImageNames = ordered.map((x) => x.name);
+      gaImageOrients = ordered.map((x) => x.orient);
       if (changed) {
         console.log("[export actual] diagrams reordered to the Diagrams step order:",
           gaImageNames.map((n) => n.split("__")[0] || "(untagged)"));
@@ -4864,16 +5121,28 @@ export async function generateReenaDocx(options: ExportOptions): Promise<ExportR
       if (f && Buffer.isBuffer(f.buffer)) gaBuffers.push(f.buffer);
     }
     if (gaBuffers.length) {
-      const first = await optimizeDocxImage(gaBuffers[0], "gaDrawing", "gaDrawing");
+      // Each diagram is laid onto a white frame-shaped canvas in its own
+      // orientation, so Word's fixed-size stretch can no longer squash it.
+      const first = await letterboxGaDrawing(
+        await optimizeDocxImage(gaBuffers[0], "gaDrawing", "gaDrawing"),
+        gaImageOrients[0] || "landscape"
+      );
       imageMap.set("gaDrawing", {
         buffer: first,
         contentType: "image/jpeg",
         url: gaImageUrls[0] || gaImageUrl,
       });
       for (let gi = 1; gi < gaBuffers.length; gi += 1) {
-        const extra = await optimizeDocxImage(gaBuffers[gi], "gaDrawing", "gaDrawing");
+        const extra = await letterboxGaDrawing(
+          await optimizeDocxImage(gaBuffers[gi], "gaDrawing", "gaDrawing"),
+          gaImageOrients[gi] || "landscape"
+        );
         if (extra && Buffer.isBuffer(extra)) gaExtraBuffers.push(extra);
       }
+      console.log(
+        "[export actual] diagram orientations:",
+        gaImageOrients.slice(0, gaBuffers.length).join(", ") || "(none)"
+      );
     }
   } catch (err) {
     console.error("[export actual] gaDrawing fetch step threw - ignoring:", err);
@@ -4949,15 +5218,51 @@ export async function generateReenaDocx(options: ExportOptions): Promise<ExportR
   // the server's reverse-proxy read timeout must also be raised to match.
   // Adapt photo dimensions/quality to scale so very large reports produce a
   // file Word can still open and the server doesn't run out of memory holding
-  // thousands of images. ~2 photos/report worst case.
-  const approxPhotos = expandedReports.length * 2;
+  // thousands of images.
+  //
+  // This used to be expandedReports.length * 2 - a worst-case guess of two
+  // photos on every point - so an ordinary report was pushed into a smaller,
+  // softer tier for photos it does not have: 700 points with ONE photo each
+  // counted as 1400 and printed at 139dpi instead of 203dpi. Count the real
+  // photo rows instead, capped at the 8 per point a block can hold.
+  //
+  // The floor of one per point covers the S3-filename fallback further down,
+  // which can find photos the database has no row for; without it a report
+  // whose photo rows are missing would pick the biggest tier and could run
+  // the server out of memory.
+  let countedPhotos = 0;
+  for (const list of photosByReportId.values()) {
+    countedPhotos += Math.min(list.length, 8);
+  }
+  const approxPhotos = Math.max(countedPhotos, expandedReports.length);
+  // A report photo prints 9.38in wide on A3 (OBSERVATION_PHOTO_SIZE[0] at
+  // 96dpi), so the source width IS the printed resolution:
+  //
+  //   4096px (the camera original) = 437dpi
+  //   1900px                       = 203dpi - good
+  //   1280px                       = 137dpi - visibly soft   <-- was the default
+  //
+  // Every photo was being reduced to 137dpi, which is why a sharp original
+  // came back soft in the finished report. The first tier now keeps 203dpi.
+  // Larger exports still step down, because a file with thousands of photos
+  // has to stay openable in Word and has to fit in the server's memory.
   OBS_PHOTO_TARGET =
     approxPhotos > 6000
-      ? { width: 1000, height: 660, quality: 78 } // huge reports: still keep files openable
+      ? { width: 1100, height: 740, quality: 80 } // 117dpi - keep the file openable
       : approxPhotos > 2500
-        ? { width: 1100, height: 720, quality: 84 }
-        : { width: 1280, height: 860, quality: 88 }; // normal reports: max clarity for drawings
-  console.log("[DOCX PHOTO TARGET]", { approxPhotos, target: OBS_PHOTO_TARGET });
+        ? { width: 1300, height: 875, quality: 84 } // 139dpi
+        : approxPhotos > 1200
+          ? { width: 1600, height: 1075, quality: 88 } // 171dpi
+          : { width: 1900, height: 1280, quality: 90 }; // 203dpi - good on paper
+  console.log("[DOCX PHOTO TARGET]", {
+    points: expandedReports.length,
+    countedPhotos,
+    approxPhotos,
+    target: OBS_PHOTO_TARGET,
+    printedDpiSinglePhoto: Math.round(
+      OBS_PHOTO_TARGET.width / (OBSERVATION_PHOTO_SIZE[0] / 96)
+    ),
+  });
 
   // Safety cap on the photo-fetch phase, scaled by report count (700ms/report),
   // min 4 min, max 45 min so very large reports aren't cut off. NOTE: the
@@ -4976,6 +5281,28 @@ export async function generateReenaDocx(options: ExportOptions): Promise<ExportR
     1_500_000,
     Math.max(600_000, expandedReports.length * 3_000)
   );
+  // Four downloads at a time, reading up to 10 points ahead of the point
+  // being rendered. Four lanes keep the network busy without flooding S3,
+  // and a 10-point window bounds what is held in memory to roughly 20
+  // photos - about 36MB - however long the report is.
+  const PHOTO_QUEUE_LANES = 4;
+  const PHOTO_QUEUE_AHEAD = 10;
+  const photoQueue = createPhotoQueue(PHOTO_QUEUE_LANES);
+  /** Start downloading the photos of the next few points, in point order. */
+  const queuePhotosAhead = (fromIndex: number): void => {
+    const until = Math.min(expandedReports.length, fromIndex + PHOTO_QUEUE_AHEAD);
+    for (let k = fromIndex; k < until; k += 1) {
+      const ahead = expandedReports[k] as { id?: unknown } | undefined;
+      const aheadId = String(ahead?.id ?? "").trim();
+      if (!aheadId) continue;
+      // Only the first two photos: a point almost always has one or two, and
+      // queueing a rare eight-photo point's whole set would blow the window.
+      for (const p of (photosByReportId.get(aheadId) || []).slice(0, 2)) {
+        const u = normalizeS3Url((p as { url?: unknown })?.url as string);
+        if (u) photoQueue.queue(u, `photo[${aheadId}]`);
+      }
+    }
+  };
   const phaseStartedAt = Date.now();
   let phaseDeadlineHit = false;
 
@@ -5157,6 +5484,9 @@ export async function generateReenaDocx(options: ExportOptions): Promise<ExportR
       // ALL of this point's photos render TOGETHER as a grid under its one
       // table. Cap at 8 so a point with an unusual number of photos stays sane.
       const selectedPhotos = reportPhotos.slice(0, 8);
+      // Keep the queue full: by the time this point is reached its photo is
+      // usually already downloaded, and the ones after it are on their way.
+      queuePhotosAhead(i);
       void firstPhotoRow; // (kept above for logging/claim; grid uses selectedPhotos)
       let fetchedAny = false;
       let lastFetchFailureReason: string | null = null;
@@ -5171,7 +5501,7 @@ export async function generateReenaDocx(options: ExportOptions): Promise<ExportR
             return { ok: false as const, reason: "row has no url and no path" };
           }
           try {
-            const fetched = await fetchImageBuffer(candidate, `photo[${rid}]`);
+            const fetched = await photoQueue.collect(candidate, `photo[${rid}]`);
             if (fetched && Buffer.isBuffer(fetched.buffer) && fetched.buffer.length > 0) {
               return { ok: true as const, buffer: fetched.buffer, contentType: fetched.contentType };
             }
@@ -5365,12 +5695,9 @@ export async function generateReenaDocx(options: ExportOptions): Promise<ExportR
     // "Km: 6.10" printed in an uploaded survey), so re-exporting never shifts
     // the chainage. Only when the report has no km of its own do we fall back to
     // the cumulative haversine distance along the ordered route.
-    const rawKm =
-      r.kms != null && String(r.kms).trim() !== ""
-        ? Number(r.kms)
-        : r.km != null && String(r.km).trim() !== ""
-          ? Number(r.km)
-          : NaN;
+    // One shared rule - see lib/pointKm.ts - so the document, the points grid
+    // and the Excel sheet print the same chainage for the same point.
+    const rawKm = sharedOwnKm(r as unknown as Record<string, unknown>);
     const kmText = Number.isFinite(rawKm)
       ? formatKmValue(rawKm)
       : formatKmValue(r.calculated_km);
@@ -5443,7 +5770,11 @@ export async function generateReenaDocx(options: ExportOptions): Promise<ExportR
       bufferSize: entry?.buffer?.length || 0,
     });
 
-    const categoryIcon = await loadCategoryIcon(r.category);
+    // A point can be set to print no category drawing at all, while keeping
+    // its category for the grid, the summary tables and the sorting.
+    const iconHidden =
+      Number((r as { hide_category_icon?: unknown }).hide_category_icon ?? 0) === 1;
+    const categoryIcon = iconHidden ? null : await loadCategoryIcon(r.category);
     let categoryIconKey = "";
     let hasCategoryIcon = false;
     if (categoryIcon?.buffer && categoryIcon.buffer.length > 0) {
@@ -10557,6 +10888,101 @@ export async function generateReenaDocx(options: ExportOptions): Promise<ExportR
     });
   } catch (err) {
     console.error("[CLIENT DOCX POLISH] patch failed - non-fatal:", err);
+  }
+
+  // ----- ONE HEADER AND ONE FOOTER FOR THE WHOLE REPORT ----------------
+  // The template is built from five sections and each one carried its OWN
+  // header and footer part (header1-4, footer1-5). The passes above write
+  // the same content into every one of them, so the printed report looks
+  // right - but in Word they are still nine separate parts. Editing the
+  // header or footer on one page therefore changed only that section's
+  // pages and the rest of the report kept the old one.
+  //
+  // Point every reference at ONE header part and ONE footer part. The
+  // content is identical either way, so nothing about the printed report
+  // changes - but an edit made anywhere in Word now applies to every page.
+  // A section that references nothing already inherits from the section
+  // before it, so it needs no reference adding.
+  //
+  // The now-spare parts are LEFT IN THE FILE, simply unreferenced: deleting
+  // parts risks Word's "unreadable content" repair prompt for no real gain.
+  try {
+    const hfDocFile = renderedZip.file("word/document.xml");
+    const hfRelsFile = renderedZip.file("word/_rels/document.xml.rels");
+    if (hfDocFile && hfRelsFile) {
+      let hfDocXml = hfDocFile.asText();
+      const hfRelsXml = hfRelsFile.asText();
+
+      // Every relationship that points at a header (or footer) part.
+      const relsOfKind = (kind: "header" | "footer"): { id: string; target: string }[] => {
+        const out: { id: string; target: string }[] = [];
+        const re = /<Relationship\b[^>]*\/>/g;
+        let m: RegExpExecArray | null;
+        while ((m = re.exec(hfRelsXml)) !== null) {
+          const tag = m[0];
+          const type = (tag.match(/Type="([^"]+)"/) || [])[1] || "";
+          if (!type.endsWith("/" + kind)) continue;
+          const id = (tag.match(/Id="([^"]+)"/) || [])[1] || "";
+          const target = (tag.match(/Target="([^"]+)"/) || [])[1] || "";
+          if (id && target) out.push({ id, target });
+        }
+        return out;
+      };
+
+      // Keep the part the FIRST section already uses, so page 1 is certain to
+      // look exactly as it did. If no section names one, keep the
+      // lowest-numbered part (header1.xml / footer1.xml).
+      const keeperFor = (kind: "header" | "footer"): string | null => {
+        const rels = relsOfKind(kind);
+        if (!rels.length) return null;
+        const firstRef = new RegExp(`<w:${kind}Reference\\b[^>]*r:id="([^"]+)"`).exec(hfDocXml);
+        const firstId = firstRef ? firstRef[1] : "";
+        if (firstId && rels.some((r) => r.id === firstId)) return firstId;
+        const numOf = (t: string) => {
+          const n = Number((t.match(/(\d+)\.xml$/) || [])[1]);
+          return Number.isFinite(n) ? n : Number.MAX_SAFE_INTEGER;
+        };
+        return [...rels].sort((a, b) => numOf(a.target) - numOf(b.target))[0].id;
+      };
+
+      const hdrKeep = keeperFor("header");
+      const ftrKeep = keeperFor("footer");
+
+      // Repoint every reference, keeping its w:type (default / first / even)
+      // so no section's page layout changes - only which part it reads.
+      let hdrRepointed = 0;
+      let ftrRepointed = 0;
+      if (hdrKeep) {
+        hfDocXml = hfDocXml.replace(/<w:headerReference\b[^>]*\/>/g, (tag) => {
+          const type = (tag.match(/w:type="([^"]+)"/) || [])[1] || "default";
+          const next = `<w:headerReference w:type="${type}" r:id="${hdrKeep}"/>`;
+          if (next !== tag) hdrRepointed += 1;
+          return next;
+        });
+      }
+      if (ftrKeep) {
+        hfDocXml = hfDocXml.replace(/<w:footerReference\b[^>]*\/>/g, (tag) => {
+          const type = (tag.match(/w:type="([^"]+)"/) || [])[1] || "default";
+          const next = `<w:footerReference w:type="${type}" r:id="${ftrKeep}"/>`;
+          if (next !== tag) ftrRepointed += 1;
+          return next;
+        });
+      }
+
+      if (hdrRepointed || ftrRepointed) renderedZip.file("word/document.xml", hfDocXml);
+      console.log("[DOCX ONE HEADER/FOOTER]", {
+        headerPart: hdrKeep,
+        footerPart: ftrKeep,
+        headerRefsRepointed: hdrRepointed,
+        footerRefsRepointed: ftrRepointed,
+        distinctHeaderPartsNowUsed: hdrKeep ? 1 : 0,
+        distinctFooterPartsNowUsed: ftrKeep ? 1 : 0,
+      });
+    }
+  } catch (hfErr) {
+    // A report with per-section headers is still a valid report - never fail
+    // the export over this.
+    console.error("[DOCX ONE HEADER/FOOTER] could not merge - non-fatal:", hfErr);
   }
 
   // ----- Stage Summary table (Category / Count / %). The template has no
