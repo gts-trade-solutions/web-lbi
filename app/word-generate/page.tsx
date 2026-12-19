@@ -639,7 +639,7 @@ export default function ProjectReportsPage() {
 
         {/* ========= EXPORT MODAL ========= */}
         {exportModalOpen && (
-          <div style={styles.modalOverlay} onMouseDown={() => setExportModalOpen(false)}>
+          <div style={styles.modalOverlay}>
             <div
               style={{ ...styles.modalCard, width: "min(720px, 96vw)" }}
               onMouseDown={(e) => e.stopPropagation()}
@@ -840,7 +840,7 @@ export default function ProjectReportsPage() {
 
         {/* ========= DOWNLOAD PROGRESS MODAL ========= */}
         {dlOpen && (
-          <div style={styles.modalOverlay} onMouseDown={() => (dlDone ? closeDl() : null)}>
+          <div style={styles.modalOverlay}>
             <div
               style={{ ...styles.modalCard, width: "min(640px, 96vw)" }}
               onMouseDown={(e) => e.stopPropagation()}
@@ -1396,7 +1396,7 @@ function RouteSetupModal({
 
   // Use same overlay style as your page (NO change to existing styles object)
   return (
-    <div style={styles.modalOverlay} onMouseDown={onClose}>
+    <div style={styles.modalOverlay}>
       <div
         style={{ ...styles.modalCard, width: "min(920px, 96vw)", maxHeight: "92vh", overflow: "auto" as any }}
         onMouseDown={(e) => e.stopPropagation()}
