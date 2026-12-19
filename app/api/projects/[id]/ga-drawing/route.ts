@@ -29,6 +29,41 @@ async function ensureGaDrawingsTable() {
   `);
 }
 
+// Self-healing `orientation` column on the diagram rows. The Diagrams step
+// asks which way round each drawing is when the file is picked (landscape =
+// lying flat, portrait = standing upright) and the Word export shapes that
+// one drawing to match instead of stretching every diagram into the same
+// wide box. Blank = landscape, which is how every diagram saved before this
+// option behaved.
+async function ensureImageOrientationColumn(): Promise<boolean> {
+  try {
+    const [rows] = await pool.query(
+      "SHOW COLUMNS FROM project_route_page_images LIKE 'orientation'"
+    );
+    if (Array.isArray(rows) && rows.length) return true;
+  } catch (e) {
+    console.error("[api/ga-drawing] orientation column check failed:", e);
+    return false;
+  }
+  try {
+    await pool.query(
+      "ALTER TABLE project_route_page_images ADD COLUMN orientation VARCHAR(10) NULL"
+    );
+    console.log("[api/ga-drawing] added project_route_page_images.orientation column");
+    return true;
+  } catch (e) {
+    console.error("[api/ga-drawing] orientation ALTER failed:", e);
+    return false;
+  }
+}
+
+// Only the two answers the wizard can give are stored; anything else becomes
+// null, which the export reads as landscape.
+function normalizeOrientation(v: unknown): string | null {
+  const t = String(v ?? "").trim().toLowerCase();
+  return t === "portrait" || t === "landscape" ? t : null;
+}
+
 export async function GET(request: Request, context: Ctx) {
   try {
     requireAuth(request);
@@ -200,24 +235,33 @@ export async function POST(request: Request, context: Ctx) {
         file_name: String(x?.file_name || x?.fileName || "").trim() || null,
         mime_type: String(x?.mime_type || x?.mimeType || "").trim() || null,
         file_size: Number.isFinite(Number(x?.file_size ?? x?.fileSize)) ? Number(x?.file_size ?? x?.fileSize) : null,
+        orientation: normalizeOrientation(x?.orientation),
       }))
       .filter((r: any) => r.file_url);
 
+    const hasOrientation = imageRows.length ? await ensureImageOrientationColumn() : false;
+
     if (imageRows.length) {
+      // The orientation column is left out entirely when the database has
+      // not grown it (an ALTER can fail on a locked-down user), so a save
+      // still goes through - those diagrams just print landscape.
+      const cols = [
+        "id",
+        "project_page_id",
+        "project_id",
+        "user_id",
+        "file_url",
+        "file_name",
+        "mime_type",
+        "file_size",
+        ...(hasOrientation ? ["orientation"] : []),
+      ];
+      const rowPlaceholder = `(${cols.map(() => "?").join(", ")})`;
       await pool.query(
         `INSERT INTO project_route_page_images
-         (id, project_page_id, project_id, user_id, file_url, file_name, mime_type, file_size)
-         VALUES ${imageRows.map(() => "(?, ?, ?, ?, ?, ?, ?, ?)").join(", ")}`,
-        imageRows.flatMap((r: any) => [
-          r.id,
-          r.project_page_id,
-          r.project_id,
-          r.user_id,
-          r.file_url,
-          r.file_name,
-          r.mime_type,
-          r.file_size,
-        ])
+         (${cols.join(", ")})
+         VALUES ${imageRows.map(() => rowPlaceholder).join(", ")}`,
+        imageRows.flatMap((r: any) => cols.map((c) => r[c]))
       );
     }
 

@@ -105,6 +105,26 @@ export async function PUT(request: Request, context: Ctx) {
       body.location = v ? v : null;
     }
 
+    // Self-healing hide_category_icon column. Most points print the drawing
+    // for their category in the CATEGORY cell, but on some points the
+    // surveyor does not want one - the symbol says nothing useful there, or
+    // it is simply the wrong picture for what was seen. This turns it off
+    // for that one point without changing its category.
+    if (Object.prototype.hasOwnProperty.call(body, "hide_category_icon")) {
+      if (!cols.has("hide_category_icon")) {
+        try {
+          await pool.query(
+            "ALTER TABLE reports ADD COLUMN hide_category_icon TINYINT(1) NOT NULL DEFAULT 0"
+          );
+          cols.add("hide_category_icon");
+          console.log("[api/reports/:id] added reports.hide_category_icon column");
+        } catch (e) {
+          console.error("[api/reports/:id] hide_category_icon ALTER failed:", e);
+        }
+      }
+      body.hide_category_icon = body.hide_category_icon ? 1 : 0;
+    }
+
     const allowed = [
       "route_id",
       "category",
@@ -127,6 +147,7 @@ export async function PUT(request: Request, context: Ctx) {
       "location",
       "resolved_location",
       "pinned",
+      "hide_category_icon",
     ];
     const updates = allowed.filter((k) => cols.has(k) && Object.prototype.hasOwnProperty.call(body, k));
     if (!updates.length) {
