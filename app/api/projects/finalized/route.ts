@@ -40,6 +40,23 @@ export async function GET(request: Request) {
         ORDER BY pf.created_at DESC`
     );
 
+    // mysql2 hands a DATETIME back as a JS Date, and String(date) reads
+    // "Wed Mar 04 2026 08:15:00 GMT+0530 (India Standard Time)". Sorting
+    // those as TEXT ordered the page by WEEKDAY NAME - every Friday before
+    // every Monday before every Saturday - which is why the finished list
+    // came out in no sensible order. Dates go out as ISO (which the browser
+    // parses the same everywhere) and are compared as real moments.
+    const whenMs = (v: unknown): number => {
+      if (v instanceof Date) return v.getTime();
+      if (v === null || typeof v === "undefined" || v === "") return 0;
+      const t = Date.parse(String(v));
+      return Number.isFinite(t) ? t : 0;
+    };
+    const isoOf = (v: unknown): string => {
+      const ms = whenMs(v);
+      return ms ? new Date(ms).toISOString() : "";
+    };
+
     // uploadedAt is the NEWEST finalized file (the rows arrive newest
     // first, so it is the first one seen). projectCreatedAt is the project
     // itself, which is the only date a finished project with no uploaded
@@ -63,10 +80,10 @@ export async function GET(request: Request) {
           projectId: pid,
           projectName: String(r.project_name || "Untitled project"),
           files: [],
-          latest: String(r.created_at || ""),
+          latest: isoOf(r.created_at),
           finished: false,
-          uploadedAt: r.created_at ? String(r.created_at) : null,
-          projectCreatedAt: r.project_created_at ? String(r.project_created_at) : null,
+          uploadedAt: isoOf(r.created_at) || null,
+          projectCreatedAt: isoOf(r.project_created_at) || null,
         });
       }
       byProject.get(pid)!.files.push({
@@ -91,17 +108,17 @@ export async function GET(request: Request) {
         if (existing) {
           existing.finished = true;
           if (!existing.projectCreatedAt && r.created_at) {
-            existing.projectCreatedAt = String(r.created_at);
+            existing.projectCreatedAt = isoOf(r.created_at) || null;
           }
         } else {
           byProject.set(pid, {
             projectId: pid,
             projectName: String(r.name || "Untitled project"),
             files: [],
-            latest: String(r.created_at || ""),
+            latest: isoOf(r.created_at),
             finished: true,
             uploadedAt: null,
-            projectCreatedAt: r.created_at ? String(r.created_at) : null,
+            projectCreatedAt: isoOf(r.created_at) || null,
           });
         }
       }
@@ -109,10 +126,15 @@ export async function GET(request: Request) {
       console.warn("[api/projects/finalized] status merge skipped:", e);
     }
 
-    // Most-recently-finalized projects first.
-    const projects = Array.from(byProject.values()).sort((a, b) =>
-      String(b.latest).localeCompare(String(a.latest))
-    );
+    // Most-recently-finalized projects first. Compared as real moments,
+    // not as text (see whenMs above). A project with no usable date at all
+    // sorts last, by name, instead of landing somewhere arbitrary.
+    const projects = Array.from(byProject.values()).sort((a, b) => {
+      const ta = whenMs(a.latest);
+      const tb = whenMs(b.latest);
+      if (ta !== tb) return tb - ta;
+      return a.projectName.localeCompare(b.projectName);
+    });
 
     return Response.json({ projects });
   } catch (error) {
