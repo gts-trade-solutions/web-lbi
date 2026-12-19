@@ -2,6 +2,9 @@ import { NextResponse } from "next/server";
 import * as XLSX from "xlsx";
 import pool from "../../../../../lib/db";
 import { requireAuth } from "../../../../../lib/auth";
+import { pickStoredLocation } from "../../../../../lib/pointLocation";
+import { resolveKm } from "../../../../../lib/pointKm";
+import { pickLat, pickLon as pickLng } from "../../../../../lib/pointCoords";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -27,20 +30,8 @@ async function safeQuery(sql: string, args: unknown[] = []): Promise<Row[]> {
 // (finite), which would turn a no-GPS report into coordinate (0,0) and wreck the
 // cumulative KM column with a ~8,600 km phantom jump. Kept in sync with
 // lib/reenaTemplateExport.ts so Word and Excel KM match.
-function firstFiniteCoord(candidates: unknown[]): number | null {
-  for (const c of candidates) {
-    if (c === null || typeof c === "undefined" || String(c).trim() === "") continue;
-    const n = Number(c);
-    if (Number.isFinite(n)) return n;
-  }
-  return null;
-}
-function pickLat(r: Row): number | null {
-  return firstFiniteCoord([r.latitude, r.lat, r.ne_latitude, r.ne_lat, r.loc_lat]);
-}
-function pickLng(r: Row): number | null {
-  return firstFiniteCoord([r.longitude, r.lng, r.ne_longitude, r.ne_lng, r.lon, r.loc_lon]);
-}
+// The coordinate columns are read in one place for the whole app - see
+// lib/pointCoords.ts - so the grid, this file and the Excel sheet agree.
 function haversineKm(lat1: number, lon1: number, lat2: number, lon2: number): number {
   const R = 6371;
   const toRad = (v: number) => (v * Math.PI) / 180;
@@ -116,21 +107,19 @@ export async function GET(request: Request, context: Ctx) {
     const coords =
       lat !== null && lng !== null ? `${lat.toFixed(6)}, ${lng.toFixed(6)}` : "";
 
-    // Location: the cached reverse-geocoded place name the Word export stores
-    // (reports.resolved_location), falling back to other stored location
-    // fields. Blank when none has been resolved yet.
-    const location =
-      String(
-        r.resolved_location ||
-          r.location ||
-          r.address ||
-          r.location_name ||
-          r.place ||
-          r.landmark ||
-          ""
-      ).trim();
+    // The same place name the portal and the Word report show - one shared
+    // rule, see lib/pointLocation.ts. This sheet used to read the AUTOMATIC
+    // name first, so a location a surveyor had corrected by hand showed
+    // correctly on screen and wrongly in the spreadsheet.
+    const location = pickStoredLocation(r as unknown as Record<string, unknown>);
 
-    aoa.push([idx + 1, Number(total.toFixed(2)), location, coords]);
+    // The KM the point itself carries wins; the running distance along the
+    // route is only a fallback. This sheet used to print the measured
+    // distance ALWAYS, so a chainage that was typed in by hand - or
+    // renumbered by combining two projects - was silently replaced here
+    // while the portal and the Word report showed it correctly.
+    const km = resolveKm(r as unknown as Record<string, unknown>, total);
+    aoa.push([idx + 1, Number.isFinite(km) ? Number(km.toFixed(2)) : "", location, coords]);
   });
 
   // Build the workbook.
