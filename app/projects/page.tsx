@@ -22,6 +22,20 @@ type ProjectRow = {
   deleted_by?: string | null;
 };
 
+// The year a project belongs to, taken from the date the list already
+// shows. Returns "" when there is no usable date, so those projects can be
+// gathered under a choice of their own instead of vanishing from every year.
+function projectYear(p: ProjectRow): string {
+  const raw = (p as unknown as { created_at?: unknown })?.created_at;
+  if (raw === null || typeof raw === "undefined" || raw === "") return "";
+  const d = raw instanceof Date ? raw : new Date(String(raw));
+  const t = d.getTime();
+  if (!Number.isFinite(t)) return "";
+  const y = d.getFullYear();
+  // Anything outside this range is a broken date, not a real year.
+  return y >= 1990 && y <= 2200 ? String(y) : "";
+}
+
 // One match returned by the smart "find a report" search (/api/search).
 type SmartHit = {
   id: string;
@@ -980,6 +994,9 @@ export default function ProjectsPage() {
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [q, setQ] = useState("");
+  // Year filter for the project list. "all" = every year; "none" = the
+  // projects that carry no usable date at all, so they can still be found.
+  const [yearFilter, setYearFilter] = useState<string>("all");
   const [exporting, setExporting] = useState(false);
 
   // ---- Smart "find a report" search (route-aware, searches inside points) ----
@@ -1298,10 +1315,44 @@ export default function ProjectsPage() {
   const [previewReady, setPreviewReady] = useState(false);
 
   const filtered = useMemo(() => {
+    let list = projects;
+    if (yearFilter === "none") {
+      list = list.filter((p) => !projectYear(p));
+    } else if (yearFilter !== "all") {
+      list = list.filter((p) => projectYear(p) === yearFilter);
+    }
     const s = q.trim().toLowerCase();
-    if (!s) return projects;
-    return projects.filter((p) => JSON.stringify(p).toLowerCase().includes(s));
-  }, [projects, q]);
+    if (!s) return list;
+    return list.filter((p) => JSON.stringify(p).toLowerCase().includes(s));
+  }, [projects, q, yearFilter]);
+
+  // The years to offer, newest first, each with how many projects it holds.
+  // Counted over EVERY project, not the search results, so the list doesn't
+  // shuffle about while the user is typing.
+  const yearOptions = useMemo(() => {
+    const counts = new Map<string, number>();
+    let undated = 0;
+    for (const p of projects) {
+      const y = projectYear(p);
+      if (!y) { undated += 1; continue; }
+      counts.set(y, (counts.get(y) || 0) + 1);
+    }
+    const years = Array.from(counts.entries())
+      .sort((a, b) => Number(b[0]) - Number(a[0]))
+      .map(([year, count]) => ({ year, count }));
+    return { years, undated };
+  }, [projects]);
+
+  // A year that no longer exists (the only project in it was deleted, or the
+  // list was reloaded) would silently hide everything, so fall back to all.
+  useEffect(() => {
+    if (yearFilter === "all") return;
+    if (yearFilter === "none") {
+      if (!yearOptions.undated) setYearFilter("all");
+      return;
+    }
+    if (!yearOptions.years.some((y) => y.year === yearFilter)) setYearFilter("all");
+  }, [yearOptions, yearFilter]);
 
   const safeName = (p: ProjectRow) =>
     p.name || p.title || p.project_name || "Untitled Project";
@@ -3239,7 +3290,32 @@ export default function ProjectsPage() {
               Clear
             </button>
           ) : null}
+          <select
+            aria-label="Filter projects by year"
+            title="Show only the projects from one year"
+            style={styles.yearSelect}
+            value={yearFilter}
+            onChange={(e) => setYearFilter(e.target.value)}
+          >
+            <option value="all">All years ({projects.length})</option>
+            {yearOptions.years.map((y) => (
+              <option key={y.year} value={y.year}>
+                {y.year} ({y.count})
+              </option>
+            ))}
+            {yearOptions.undated > 0 ? (
+              <option value="none">No date ({yearOptions.undated})</option>
+            ) : null}
+          </select>
         </div>
+        {yearFilter !== "all" ? (
+          <div style={styles.yearNote}>
+            Showing <b>{yearFilter === "none" ? "projects with no date" : yearFilter}</b> only.{" "}
+            <button style={styles.yearClear} onClick={() => setYearFilter("all")}>
+              Show all years
+            </button>
+          </div>
+        ) : null}
       </div>
 
       {loading ? (
@@ -3365,7 +3441,7 @@ export default function ProjectsPage() {
       )}
 
       {binOpen && (
-        <div style={styles.modalOverlay} onClick={() => setBinOpen(false)}>
+        <div style={styles.modalOverlay}>
           <div
             style={{ ...styles.modal, width: "min(720px, 96vw)", maxHeight: "85vh", overflowY: "auto" }}
             onClick={(e) => e.stopPropagation()}
@@ -3468,9 +3544,6 @@ export default function ProjectsPage() {
       {pendingImportFile && (
         <div
           style={styles.modalOverlay}
-          onClick={() => {
-            if (!importingDocx) setPendingImportFile(null);
-          }}
         >
           <div style={styles.modal} onClick={(e) => e.stopPropagation()}>
             <div style={{ fontSize: 18, fontWeight: 800, marginBottom: 6 }}>
@@ -3523,9 +3596,6 @@ export default function ProjectsPage() {
       {pwOpen && (
         <div
           style={styles.modalOverlay}
-          onClick={() => {
-            if (!pwBusy) setPwOpen(false);
-          }}
         >
           <div style={styles.modal} onClick={(e) => e.stopPropagation()}>
             <div style={{ fontSize: 18, fontWeight: 800, marginBottom: 10 }}>
@@ -3653,7 +3723,7 @@ export default function ProjectsPage() {
       )}
 
       {newOpen && (
-        <div style={styles.modalOverlay} onClick={() => setNewOpen(false)}>
+        <div style={styles.modalOverlay}>
           <div style={styles.modal} onClick={(e) => e.stopPropagation()}>
             <div style={{ fontSize: 18, fontWeight: 800, marginBottom: 10 }}>
               Create Project
@@ -3698,9 +3768,6 @@ export default function ProjectsPage() {
       {editOpen && (
         <div
           style={styles.modalOverlay}
-          onClick={() => {
-            if (!savingEdit) setEditOpen(false);
-          }}
         >
           <div style={styles.modal} onClick={(e) => e.stopPropagation()}>
             <div style={{ fontSize: 18, fontWeight: 800, marginBottom: 10 }}>
@@ -3750,9 +3817,6 @@ export default function ProjectsPage() {
       {combineOpen && (
         <div
           style={styles.modalOverlay}
-          onClick={() => {
-            if (!combining) setCombineOpen(false);
-          }}
         >
           <div
             style={{ ...styles.modal, maxHeight: "90vh", overflowY: "auto" }}
@@ -4830,6 +4894,36 @@ const styles: Record<string, React.CSSProperties> = {
     boxShadow: "0 1px 2px rgba(16,24,40,0.06)",
   },
   searchIcon: { color: "#667085", fontSize: 14 },
+  yearSelect: {
+    padding: "8px 10px",
+    borderRadius: 10,
+    border: "1px solid #EAECF0",
+    background: "#fff",
+    cursor: "pointer",
+    fontWeight: 700,
+    fontSize: 12,
+    color: "#344054",
+    outline: "none",
+  },
+  yearNote: {
+    marginTop: 8,
+    fontSize: 12,
+    fontWeight: 700,
+    color: "#667085",
+    display: "flex",
+    alignItems: "center",
+    gap: 8,
+  },
+  yearClear: {
+    padding: "4px 8px",
+    borderRadius: 8,
+    border: "1px solid #EAECF0",
+    background: "#fff",
+    cursor: "pointer",
+    fontWeight: 800,
+    fontSize: 11,
+    color: "#175CD3",
+  },
   searchInput: { flex: 1, border: "none", outline: "none", fontSize: 14, color: "#101828" },
   clearBtn: {
     padding: "8px 10px",
