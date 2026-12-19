@@ -35,7 +35,14 @@ export async function POST(request: Request) {
     });
 
     if (!email || !plainPassword) {
-      return Response.json({ error: "Email and password are required" }, { status: 400 });
+      // Name the field that is actually empty. "Email and password are
+      // required" left the user guessing which one they had missed.
+      const missing = !email && !plainPassword
+        ? "Enter your email address and password."
+        : !email
+          ? "Enter your email address."
+          : "Enter your password.";
+      return Response.json({ error: missing }, { status: 400 });
     }
 
     const [columnRows] = await pool.query("SHOW COLUMNS FROM users");
@@ -69,7 +76,13 @@ export async function POST(request: Request) {
         actorEmail: email,
         details: { reason: "unknown email" },
       });
-      return Response.json({ error: "Invalid email or password" }, { status: 401 });
+      // Say that the EMAIL is the problem. The old message blamed the email
+      // and the password together, so a user with a typo in their address
+      // retyped their password over and over and never got in.
+      return Response.json(
+        { error: "No account found for this email address. Check the spelling, or ask your administrator." },
+        { status: 401 }
+      );
     }
 
     const hashToCompare =
@@ -79,7 +92,18 @@ export async function POST(request: Request) {
     console.log("[auth/login] password hash exists:", Boolean(hashToCompare));
 
     if (!hashToCompare) {
-      return Response.json({ error: "Invalid email or password" }, { status: 401 });
+      // The account is real but no password was ever set on it. Telling this
+      // user to check their password is useless - no password can ever work.
+      await logActivity(request, {
+        action: "login_failed",
+        actorId: user.id,
+        actorEmail: user.email,
+        details: { reason: "account has no password set" },
+      });
+      return Response.json(
+        { error: "This account has no password set yet. Ask your administrator to set one for you." },
+        { status: 401 }
+      );
     }
 
     const passwordOk = await bcrypt.compare(plainPassword, hashToCompare);
@@ -92,7 +116,10 @@ export async function POST(request: Request) {
         actorEmail: user.email,
         details: { reason: "wrong password" },
       });
-      return Response.json({ error: "Invalid email or password" }, { status: 401 });
+      return Response.json(
+        { error: "Wrong password. Check your password and try again." },
+        { status: 401 }
+      );
     }
 
     const safeUser = {
@@ -128,6 +155,9 @@ export async function POST(request: Request) {
     );
   } catch (error) {
     console.error("[auth/login] error:", error);
-    return Response.json({ error: "Login server error" }, { status: 500 });
+    return Response.json(
+      { error: "The server could not sign you in. Try again, and tell your administrator if it keeps happening." },
+      { status: 500 }
+    );
   }
 }

@@ -13,6 +13,23 @@ export default function LoginPage() {
 
   const onLogin = async () => {
     setErr(null);
+
+    // Answer an empty box straight away rather than after a round trip, and
+    // name the box that is empty.
+    const typedEmail = email.trim();
+    if (!typedEmail && !password) {
+      setErr("Enter your email address and password.");
+      return;
+    }
+    if (!typedEmail) {
+      setErr("Enter your email address.");
+      return;
+    }
+    if (!password) {
+      setErr("Enter your password.");
+      return;
+    }
+
     setLoading(true);
 
     try {
@@ -29,7 +46,7 @@ export default function LoginPage() {
       const data = await res.json().catch(() => ({}));
 
       if (!res.ok) {
-        setErr(data?.error || "Login failed");
+        setErr(data?.error || `Could not sign you in (error ${res.status}).`);
         return;
       }
 
@@ -39,8 +56,11 @@ export default function LoginPage() {
 
       router.push("/projects");
     } catch (error) {
+      // The request never reached the server: a dropped connection is not a
+      // wrong password, and saying "Login failed" sent people hunting for a
+      // typo that was not there.
       console.error("[login] request failed:", error);
-      setErr("Login failed");
+      setErr("Could not reach the server. Check your internet connection and try again.");
     } finally {
       setLoading(false);
     }
@@ -86,7 +106,7 @@ export default function LoginPage() {
           </button>
 
           <div style={styles.footerHint}>
-            Trouble signing in? Check your credentials.
+            Trouble signing in? Ask your administrator to check your account.
           </div>
         </div>
       </div>
