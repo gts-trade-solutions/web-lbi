@@ -51,6 +51,8 @@ type SmartHit = {
   green: number;
   keyObstacles: string[];
   matchedPlaces: string[];
+  /** Where the words were found - the name, the other details, or the points. */
+  matchedIn?: "name" | "details" | "points";
   score: number;
   summaryLine: string;
 };
@@ -78,6 +80,75 @@ type SmartCorridor = {
   to: { label: string; lat: number; lng: number };
   km: number;
 };
+
+/**
+ * One search result. Lifted out of the results list so the projects NAMED
+ * for a route can be shown in the same shape under a route's coverage,
+ * instead of the two lists drifting apart.
+ */
+function SmartResultCard({ h, onOpen }: { h: SmartHit; onOpen: () => void }) {
+  const route = h.from && h.to ? `${h.from} → ${h.to}` : h.from || h.to || h.name;
+  const isImported = h.source === "imported";
+  const isFinished = String(h.status || "").toLowerCase() === "finished";
+  return (
+    <div
+      style={styles.smartResult}
+      role="button"
+      tabIndex={0}
+      onClick={onOpen}
+      onKeyDown={(e) => {
+        if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          onOpen();
+        }
+      }}
+    >
+      <div style={styles.smartResultMain}>
+        <div style={styles.smartRoute}>{route}</div>
+        <div style={styles.smartResultName}>{h.name}</div>
+        <div style={styles.smartSummaryLine}>
+          {h.points ? `${h.points} point${h.points === 1 ? "" : "s"}` : "No points yet"}
+          {h.years ? ` · ${h.years}` : ""}
+          {h.red ? ` · ${h.red} difficult` : ""}
+          {h.amber ? ` · ${h.amber} medium` : ""}
+        </div>
+        {h.keyObstacles.length ? (
+          <div style={styles.smartObstacles}>
+            <span style={styles.smartObstaclesLabel}>Key obstacles:</span>
+            {h.keyObstacles.map((c) => (
+              <span key={c} style={styles.smartChip}>{c}</span>
+            ))}
+          </div>
+        ) : null}
+        {h.matchedPlaces.length ? (
+          <div style={styles.smartMatched}>
+            {h.matchedIn === "name"
+              ? "Matched in the project name: "
+              : h.matchedIn === "details"
+              ? "Matched in the project details: "
+              : "Matched: "}
+            {h.matchedPlaces.map((m) => (
+              <span key={m} style={styles.smartMatchChip}>{m}</span>
+            ))}
+          </div>
+        ) : null}
+      </div>
+      <div style={styles.smartResultSide}>
+        <div style={{ display: "flex", gap: 6, flexWrap: "wrap", justifyContent: "flex-end" }}>
+          {isImported ? (
+            <span style={{ ...styles.smartTag, background: "#FEF3C7", color: "#92400E" }}>📄 Imported</span>
+          ) : (
+            <span style={{ ...styles.smartTag, background: "#DCFCE7", color: "#166534" }}>📱 App</span>
+          )}
+          {isFinished ? (
+            <span style={{ ...styles.smartTag, background: "#E5E7EB", color: "#374151" }}>✓ Finished</span>
+          ) : null}
+        </div>
+        <span style={styles.smartOpenBtn}>Open report →</span>
+      </div>
+    </div>
+  );
+}
 
 type ParsedPointRow = {
   point_key: string;
@@ -1011,6 +1082,11 @@ export default function ProjectsPage() {
   const [smartSegments, setSmartSegments] = useState<SmartSegment[]>([]);
   const [smartGaps, setSmartGaps] = useState<SmartGap[]>([]);
   const [smartCoveredPct, setSmartCoveredPct] = useState(0);
+  // Projects NAMED for the searched route that the corridor could not see:
+  // their points carry no GPS, or they have no points yet. Listed under the
+  // coverage so a search for a route never comes back without the project
+  // that is called exactly that.
+  const [smartNamed, setSmartNamed] = useState<SmartHit[]>([]);
   const [segSelected, setSegSelected] = useState<Record<string, boolean>>({});
   const [combineRouteName, setCombineRouteName] = useState("");
   const [combiningRoute, setCombiningRoute] = useState(false);
@@ -1407,6 +1483,7 @@ export default function ProjectsPage() {
         setSmartGaps(Array.isArray(data?.gaps) ? data.gaps : []);
         setSmartCoveredPct(Number(data?.coveredPct) || 0);
         setSmartResults([]);
+        setSmartNamed(Array.isArray(data?.nameMatches) ? data.nameMatches : []);
         // Pre-select every covering report; prefill the combined name.
         const sel: Record<string, boolean> = {};
         segs.forEach((s) => (sel[s.id] = true));
@@ -1420,11 +1497,13 @@ export default function ProjectsPage() {
         setSmartCorridor(null);
         setSmartSegments([]);
         setSmartGaps([]);
+        setSmartNamed([]);
       }
       setSmartSearched(true);
     } catch (e) {
       setSmartError(e instanceof Error ? e.message : "Search failed");
       setSmartResults([]);
+      setSmartNamed([]);
       setSmartSegments([]);
       setSmartCorridor(null);
       setSmartSearched(true);
@@ -1436,6 +1515,7 @@ export default function ProjectsPage() {
   const clearSmartSearch = () => {
     setSmartQuery("");
     setSmartResults([]);
+    setSmartNamed([]);
     setSmartSearched(false);
     setSmartError(null);
     setSmartMode("simple");
@@ -3202,76 +3282,43 @@ export default function ProjectsPage() {
                 </div>
               </>
             ) : null}
+
+            {smartNamed.length ? (
+              <div style={{ marginTop: 18, display: "grid", gap: 10 }}>
+                <div style={styles.smartResultsCount}>
+                  {`${smartNamed.length} more project${smartNamed.length === 1 ? "" : "s"} match these words`}
+                </div>
+                <div style={{ fontSize: 12, color: "#6B7280", marginTop: -4 }}>
+                  Matched by what they are called rather than by where their points sit, so they are
+                  not counted in the coverage above. Open one to see what it holds.
+                </div>
+                {smartNamed.map((h) => (
+                  <SmartResultCard
+                    key={h.id}
+                    h={h}
+                    onOpen={() => router.push(`/projects/${h.id}`)}
+                  />
+                ))}
+              </div>
+            ) : null}
           </div>
         ) : smartSearched && smartResults.length === 0 ? (
           <div style={styles.smartState}>
-            No reports found for that route. Try a different place name or spelling.
+            Nothing found for that. Try a place name on the route, part of the project&apos;s name, or a
+            different spelling.
           </div>
         ) : smartResults.length ? (
           <div style={styles.smartResults}>
             <div style={styles.smartResultsCount}>
               {smartResults.length} matching report{smartResults.length === 1 ? "" : "s"} — best match first
             </div>
-            {smartResults.map((h) => {
-              const route = h.from && h.to ? `${h.from} → ${h.to}` : h.from || h.to || h.name;
-              const isImported = h.source === "imported";
-              const isFinished = String(h.status || "").toLowerCase() === "finished";
-              return (
-                <div
-                  key={h.id}
-                  style={styles.smartResult}
-                  role="button"
-                  tabIndex={0}
-                  onClick={() => router.push(`/projects/${h.id}`)}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter" || e.key === " ") {
-                      e.preventDefault();
-                      router.push(`/projects/${h.id}`);
-                    }
-                  }}
-                >
-                  <div style={styles.smartResultMain}>
-                    <div style={styles.smartRoute}>{route}</div>
-                    <div style={styles.smartResultName}>{h.name}</div>
-                    <div style={styles.smartSummaryLine}>
-                      {h.points} point{h.points === 1 ? "" : "s"}
-                      {h.years ? ` · ${h.years}` : ""}
-                      {h.red ? ` · ${h.red} difficult` : ""}
-                      {h.amber ? ` · ${h.amber} medium` : ""}
-                    </div>
-                    {h.keyObstacles.length ? (
-                      <div style={styles.smartObstacles}>
-                        <span style={styles.smartObstaclesLabel}>Key obstacles:</span>
-                        {h.keyObstacles.map((c) => (
-                          <span key={c} style={styles.smartChip}>{c}</span>
-                        ))}
-                      </div>
-                    ) : null}
-                    {h.matchedPlaces.length ? (
-                      <div style={styles.smartMatched}>
-                        Matched:{" "}
-                        {h.matchedPlaces.map((m) => (
-                          <span key={m} style={styles.smartMatchChip}>{m}</span>
-                        ))}
-                      </div>
-                    ) : null}
-                  </div>
-                  <div style={styles.smartResultSide}>
-                    <div style={{ display: "flex", gap: 6, flexWrap: "wrap", justifyContent: "flex-end" }}>
-                      {isImported ? (
-                        <span style={{ ...styles.smartTag, background: "#FEF3C7", color: "#92400E" }}>📄 Imported</span>
-                      ) : (
-                        <span style={{ ...styles.smartTag, background: "#DCFCE7", color: "#166534" }}>📱 App</span>
-                      )}
-                      {isFinished ? (
-                        <span style={{ ...styles.smartTag, background: "#E5E7EB", color: "#374151" }}>✓ Finished</span>
-                      ) : null}
-                    </div>
-                    <span style={styles.smartOpenBtn}>Open report →</span>
-                  </div>
-                </div>
-              );
-            })}
+            {smartResults.map((h) => (
+              <SmartResultCard
+                key={h.id}
+                h={h}
+                onOpen={() => router.push(`/projects/${h.id}`)}
+              />
+            ))}
           </div>
         ) : null}
       </div>

@@ -235,6 +235,9 @@ type SmartHit = {
   green: number;
   keyObstacles: string[];
   matchedPlaces: string[];
+  /** Where the words were found: the project's own name, its other
+   *  details, or the places its points pass through. */
+  matchedIn: "name" | "details" | "points";
   score: number;
   summaryLine: string;
 };
@@ -322,6 +325,91 @@ export async function GET(request: Request) {
       if (!byProject.has(pid)) byProject.set(pid, []);
       byProject.get(pid)!.push(r);
     }
+
+    // ---- Matching on words, used by BOTH modes -------------------------
+    //
+    // The corridor test below can only see a project through its points'
+    // GPS. A project NAMED "Chennai to Bangalore" whose points were
+    // imported without coordinates - or which has no points yet at all -
+    // is invisible to it, and searching the very route it is named after
+    // returned nothing. So every project is also read by its words, and
+    // its own name counts for more than anywhere else the words appear.
+    const scoreText = (text: string): { frac: number; matched: string[] } => {
+      const t = String(text ?? "").toLowerCase();
+      if (!t.trim()) return { frac: 0, matched: [] };
+      if (endpoints) {
+        const matched: string[] = [];
+        if (fromText && placeInText(fromText, t)) matched.push(fromText);
+        if (toText && placeInText(toText, t)) matched.push(toText);
+        const wanted = (fromText ? 1 : 0) + (toText ? 1 : 0);
+        return { frac: wanted ? matched.length / wanted : 0, matched };
+      }
+      const matched = allTokens.filter((tok) => t.includes(tok));
+      return { frac: allTokens.length ? matched.length / allTokens.length : 0, matched };
+    };
+
+    const NAME_WEIGHT = 200; // the project's own name - the plainest answer
+    const FIELD_WEIGHT = 120; // its location, client and description
+    const POINT_WEIGHT = 100; // the places its points actually pass through
+
+    const buildTextHits = (): SmartHit[] => {
+      const out: SmartHit[] = [];
+      // EVERY live project, not only the ones that have points: a project
+      // created for a route but not yet surveyed is exactly what someone
+      // searching that route wants to know about.
+      for (const p of projects) {
+        const pid = String(p.id);
+        const roll = projectRollup(byProject.get(pid) || []);
+        const name = String(p.name || p.title || p.project_name || "Untitled Project");
+        const inName = scoreText(name);
+        const inFields = scoreText(
+          [p.location, (p as any).client_name, p.description].map((x) => String(x ?? "")).join(" | ")
+        );
+        const inPoints = scoreText(roll.usable.map((r) => bestLoc(r)).join(" | "));
+        const score =
+          Math.round(inName.frac * NAME_WEIGHT) +
+          Math.round(inFields.frac * FIELD_WEIGHT) +
+          Math.round(inPoints.frac * POINT_WEIGHT);
+        if (score <= 0) continue;
+
+        const routeStr = roll.from && roll.to ? `${roll.from} → ${roll.to}` : roll.from || roll.to || name;
+        const summaryLine = [
+          routeStr,
+          roll.usable.length
+            ? `${roll.usable.length} point${roll.usable.length === 1 ? "" : "s"}`
+            : "no points yet",
+          roll.yearStr,
+          roll.red ? `${roll.red} difficult` : "",
+        ].filter(Boolean).join(" · ");
+
+        out.push({
+          id: pid,
+          name,
+          source:
+            (p.source as string) === "imported" ||
+            /^imported from/i.test(String((p as any).description || ""))
+              ? "imported"
+              : ((p.source as string) ?? null),
+          status: (p.status as string) ?? null,
+          from: roll.from,
+          to: roll.to,
+          points: roll.usable.length,
+          years: roll.yearStr,
+          red: roll.red,
+          amber: roll.amber,
+          green: roll.green,
+          keyObstacles: roll.keyObstacles,
+          matchedPlaces: Array.from(
+            new Set([...inName.matched, ...inFields.matched, ...inPoints.matched])
+          ),
+          matchedIn: inName.frac > 0 ? "name" : inFields.frac > 0 ? "details" : "points",
+          score,
+          summaryLine,
+        });
+      }
+      out.sort((a, b) => b.score - a.score || b.points - a.points || a.name.localeCompare(b.name));
+      return out;
+    };
 
     // ===== Route-coverage mode (needs two endpoints we can locate on the map) =====
     if (endpoints) {
@@ -411,10 +499,20 @@ export async function GET(request: Request) {
 
           const coveredPct = Math.round(merged.reduce((s, [a, b]) => s + (b - a), 0) * 100);
 
+          // Projects named for this route that the corridor could not see -
+          // no GPS on their points, too few points, or no points at all.
+          // They are listed under the coverage, not mixed into it, because
+          // they have not been shown to cover any part of the line.
+          const segIds = new Set(segments.map((x) => x.id));
+          const nameMatches = buildTextHits()
+            .filter((h) => !segIds.has(h.id))
+            .slice(0, 25);
+
           return Response.json({
             query: q,
             mode: "coverage",
             from: fromText, to: toText,
+            nameMatches,
             corridor: { from: { label: fromLabel, lat: A.lat, lng: A.lng }, to: { label: toLabel, lat: B.lat, lng: B.lng }, km: Math.round(haversineKm(A, B)) },
             coveredPct,
             segments,
@@ -427,48 +525,9 @@ export async function GET(request: Request) {
     }
 
     // ===== Simple text search (single place, or route we couldn't map) =====
-    const hits: SmartHit[] = [];
-    for (const [pid, pts] of byProject) {
-      const p = projById.get(pid)!;
-      const roll = projectRollup(pts);
-      const name = String(p.name || p.title || p.project_name || "Untitled Project");
-      const projFieldText = [p.name, p.title, p.project_name, p.location, p.description].map((x) => String(x ?? "")).join(" | ");
-      const pointText = roll.usable.map((r) => bestLoc(r)).join(" | ");
-      const allText = `${projFieldText} | ${pointText}`.toLowerCase();
-
-      let score = 0;
-      const matchedPlaces: string[] = [];
-      if (endpoints) {
-        const fromHit = placeInText(fromText, allText);
-        const toHit = placeInText(toText, allText);
-        if (fromHit) matchedPlaces.push(fromText);
-        if (toHit) matchedPlaces.push(toText);
-        if (fromHit && toHit) score += 100;
-        else if (fromHit || toHit) score += 40;
-      } else {
-        let matched = 0;
-        for (const tok of allTokens) if (allText.includes(tok)) { matched++; matchedPlaces.push(tok); }
-        score += allTokens.length ? Math.round((matched / allTokens.length) * 100) : 0;
-      }
-      if (name.toLowerCase().includes(q.toLowerCase())) score += 30;
-      if (score <= 0) continue;
-
-      const routeStr = roll.from && roll.to ? `${roll.from} → ${roll.to}` : roll.from || roll.to || name;
-      const summaryLine = [routeStr, `${roll.usable.length} point${roll.usable.length === 1 ? "" : "s"}`, roll.yearStr, roll.red ? `${roll.red} difficult` : ""].filter(Boolean).join(" · ");
-      hits.push({
-        id: pid, name,
-        source:
-          (p.source as string) === "imported" ||
-          /^imported from/i.test(String((p as any).description || ""))
-            ? "imported"
-            : ((p.source as string) ?? null),
-        status: (p.status as string) ?? null,
-        from: roll.from, to: roll.to, points: roll.usable.length, years: roll.yearStr,
-        red: roll.red, amber: roll.amber, green: roll.green, keyObstacles: roll.keyObstacles,
-        matchedPlaces: Array.from(new Set(matchedPlaces)), score, summaryLine,
-      });
-    }
-    hits.sort((a, b) => b.score - a.score || b.points - a.points);
+    // Same matcher as above, so a project found by name in one mode is found
+    // by name in the other.
+    const hits = buildTextHits();
 
     return Response.json({ query: q, mode: "simple", from: fromText || null, to: toText || null, results: hits.slice(0, 25) });
   } catch (error) {
