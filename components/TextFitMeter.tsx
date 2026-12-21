@@ -117,9 +117,23 @@ function inches(n: number): string {
   return `${Math.round(n * 10) / 10} in`;
 }
 
-/** The sentence under the box, in the surveyor's own terms. */
+/**
+ * The sentence under the box, in the surveyor's own terms.
+ *
+ * The photo's size is reported at EVERY length, because it starts shrinking
+ * long before the box is full and saying "prints full size" when it does
+ * not would be a plain untruth. The wording only turns into a warning when
+ * the box is genuinely near its limit.
+ */
 export function fitMessage(fit: FieldTypingFit, photoHeightIn: number): string {
   const used = `${group(fit.chars)} of ${group(fit.limit)} characters`;
+  // A quarter of an inch off full size is not worth mentioning - rounded to
+  // one decimal it is the same number on the page.
+  const fullSize = photoHeightIn >= STD_PHOTO_H_IN - 0.25;
+  const photoLine = fullSize
+    ? "the photo prints full size"
+    : `the photo will print about ${inches(photoHeightIn)} tall, against ${inches(STD_PHOTO_H_IN)} at full size`;
+
   if (fit.level === "spills") {
     return (
       `⚠ ${group(fit.over)} characters too many (${used}). ` +
@@ -128,13 +142,12 @@ export function fitMessage(fit: FieldTypingFit, photoHeightIn: number): string {
     );
   }
   if (fit.level === "tight") {
-    return (
-      `${used} - long enough that the photo prints smaller than usual ` +
-      `(about ${inches(photoHeightIn)} instead of ${inches(STD_PHOTO_H_IN)}). ` +
-      `Past ${group(fit.limit)} it moves to the next page.`
-    );
+    const size = fullSize
+      ? ""
+      : ` It will print about ${inches(photoHeightIn)} tall, against ${inches(STD_PHOTO_H_IN)} at full size.`;
+    return `${used} - nearly full. Past ${group(fit.limit)} the photo moves to the next page.${size}`;
   }
-  return `${used} - the photo prints full size.`;
+  return `${used} - ${photoLine}.`;
 }
 
 /**

@@ -253,6 +253,18 @@ export function capCellText(
   return refused(p);
 }
 
+/**
+ * How close to the limit counts as "nearly full" and is worth a warning.
+ *
+ * The meter used to turn amber the moment the photo stopped printing at
+ * FULL size - 253 characters in Remarks, against a limit of 899. Nothing
+ * was wrong at that point: the photo simply prints a little smaller, which
+ * is true of most points. All it did was make an ordinary remark look like
+ * a mistake. A warning now means what it says - the box is nearly full -
+ * and the photo's real size is reported in plain words at every length.
+ */
+export const NEAR_LIMIT_FRACTION = 0.85;
+
 export type FieldTypingFit = {
   field: "observation" | "remarks";
   /** Characters typed so far. */
@@ -261,9 +273,11 @@ export type FieldTypingFit = {
   limit: number;
   /** Past this the photo still fits, but prints smaller than full size. */
   comfortable: number;
+  /** The length at which the box is called nearly full. */
+  near: number;
   /** How far past the limit it is now; 0 while it is within it. */
   over: number;
-  /** "ok" full-size photo | "tight" smaller photo | "spills" photo overleaf. */
+  /** "ok" room to spare | "tight" nearly full | "spills" over the limit. */
   level: "ok" | "tight" | "spills";
 };
 
@@ -284,13 +298,18 @@ export function measureTypingFit(p: PointTextInput): {
   const one = (field: "observation" | "remarks", text: string): FieldTypingFit => {
     const chars = String(text ?? "").length;
     const { limit, comfortable } = fieldLengthLimits(field, String(text ?? ""));
+    const near = Math.round(limit * NEAR_LIMIT_FRACTION);
     return {
       field,
       chars,
       limit,
       comfortable,
+      near,
       over: Math.max(0, chars - limit),
-      level: chars > limit ? "spills" : chars > comfortable ? "tight" : "ok",
+      // Judged against the LIMIT, not against the point where the photo
+      // starts shrinking: a shrinking photo is normal and is said in words,
+      // while a warning colour is kept for a box that is about to overflow.
+      level: chars > limit ? "spills" : chars >= near ? "tight" : "ok",
     };
   };
   const { roomLeftIn, longest } = measurePointRoom(p);
