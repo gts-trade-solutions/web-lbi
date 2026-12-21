@@ -2,9 +2,19 @@
 
 // Central list of every project that has an uploaded finalized report, with
 // a download for each stored .docx.
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useState } from "react";
 import { useRouter } from "next/navigation";
 import { toast } from "../../../components/Toast";
+import {
+  ALL,
+  MONTH_NAMES,
+  UNDATED,
+  dateFilterLabel,
+  matchesDateFilter,
+  matchesSearch,
+  monthTally,
+  yearTally,
+} from "../../../lib/finishedDates";
 
 type FinalFile = { id: string; fileName: string; size: number; createdAt: string };
 type FinalProject = {
@@ -17,6 +27,8 @@ type FinalProject = {
   /** When the project itself was created — the only date a finished
    *  project with no uploaded file has. */
   projectCreatedAt?: string | null;
+  /** The newest of the two: what the list is ordered by. */
+  latest?: string | null;
 };
 
 function authHeaders(): Record<string, string> {
@@ -58,6 +70,10 @@ export default function FinishedProjectsPage() {
   // Free-text filter over the loaded list — project name or any of its
   // file names. Client-side: the whole list is already here.
   const [q, setQ] = useState("");
+  // Date filters. "all" = every date; "none" = the projects that carry no
+  // usable date, so they can still be found rather than vanishing.
+  const [yearFilter, setYearFilter] = useState<string>(ALL);
+  const [monthFilter, setMonthFilter] = useState<string>(ALL);
 
   // Generate and download the project's Word report on the fly (same as the
   // export on the project page), so a finished project can be downloaded here
@@ -168,14 +184,46 @@ export default function FinishedProjectsPage() {
   };
 
   const needle = q.trim().toLowerCase();
-  const shown = needle
-    ? projects.filter(
-        (p) =>
-          p.projectName.toLowerCase().includes(needle) ||
-          p.files.some((f) => String(f.fileName || "").toLowerCase().includes(needle))
-      )
-    : projects;
+
+  // Which years the finished projects fall in, newest first, with a count each
+  // so the dropdown says how much is behind every choice.
+  const yearOptions = useMemo(() => yearTally(projects), [projects]);
+
+  // The months that actually hold something inside the chosen year, so the
+  // month list never offers an empty month.
+  const monthOptions = useMemo(() => monthTally(projects, yearFilter), [projects, yearFilter]);
+
+  // A month that the chosen year doesn't have would hide everything, so drop it.
+  useEffect(() => {
+    if (monthFilter === ALL) return;
+    if (!monthOptions.some((m) => String(m.month) === monthFilter)) setMonthFilter(ALL);
+  }, [monthOptions, monthFilter]);
+
+  // Years come and go as projects are moved back, so don't hold on to one
+  // that no longer exists.
+  useEffect(() => {
+    if (yearFilter === ALL) return;
+    if (yearFilter === UNDATED) {
+      if (!yearOptions.undated) setYearFilter(ALL);
+      return;
+    }
+    if (!yearOptions.years.some((y) => String(y.year) === yearFilter)) setYearFilter(ALL);
+  }, [yearOptions, yearFilter]);
+
+  // The date filter first, then the typed text — which searches the project's
+  // name, its file names and all of its dates, so "16", "Dec", "December 2026"
+  // and "16/12/2026" all find the same project.
+  const shown = useMemo(
+    () =>
+      projects.filter(
+        (p) => matchesDateFilter(p, yearFilter, monthFilter) && matchesSearch(p, needle)
+      ),
+    [projects, yearFilter, monthFilter, needle]
+  );
+
   const totalFiles = shown.reduce((n, p) => n + p.files.length, 0);
+  const dateFilterOn = yearFilter !== ALL || monthFilter !== ALL;
+  const filterLabel = dateFilterLabel(yearFilter, monthFilter);
 
   return (
     <div style={S.page}>
@@ -195,11 +243,11 @@ export default function FinishedProjectsPage() {
         </p>
 
         {!loading && projects.length > 0 && (
-          <div style={{ display: "flex", gap: 8, alignItems: "center", margin: "0 0 12px" }}>
+          <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap", margin: "0 0 12px" }}>
             <input
               value={q}
               onChange={(e) => setQ(e.target.value)}
-              placeholder="Search finished projects by name or file…"
+              placeholder="Search by name, file or date — try “Dec”, “16 Dec 2026”, “16/12/2026”…"
               style={{
                 flex: 1,
                 minWidth: 0,
@@ -211,10 +259,48 @@ export default function FinishedProjectsPage() {
                 outline: "none",
               }}
             />
-            {q ? (
+            <select
+              value={yearFilter}
+              onChange={(e) => setYearFilter(e.target.value)}
+              title="Show only the projects from one year"
+              style={S.dateSelect}
+            >
+              <option value={ALL}>All years ({projects.length})</option>
+              {yearOptions.years.map((y) => (
+                <option key={y.year} value={String(y.year)}>
+                  {y.year} ({y.count})
+                </option>
+              ))}
+              {yearOptions.undated > 0 ? (
+                <option value={UNDATED}>No date ({yearOptions.undated})</option>
+              ) : null}
+            </select>
+            <select
+              value={monthFilter}
+              onChange={(e) => setMonthFilter(e.target.value)}
+              title="Show only the projects from one month"
+              disabled={yearFilter === UNDATED || !monthOptions.length}
+              style={{
+                ...S.dateSelect,
+                opacity: yearFilter === UNDATED || !monthOptions.length ? 0.5 : 1,
+                cursor: yearFilter === UNDATED || !monthOptions.length ? "not-allowed" : "pointer",
+              }}
+            >
+              <option value={ALL}>All months</option>
+              {monthOptions.map((m) => (
+                <option key={m.month} value={String(m.month)}>
+                  {MONTH_NAMES[m.month]} ({m.count})
+                </option>
+              ))}
+            </select>
+            {q || dateFilterOn ? (
               <button
-                onClick={() => setQ("")}
-                title="Clear the search"
+                onClick={() => {
+                  setQ("");
+                  setYearFilter(ALL);
+                  setMonthFilter(ALL);
+                }}
+                title="Clear the search and the date filter"
                 style={{
                   padding: "10px 14px",
                   borderRadius: 10,
@@ -243,11 +329,25 @@ export default function FinishedProjectsPage() {
             <div style={S.count}>
               {shown.length} project{shown.length === 1 ? "" : "s"} · {totalFiles} file
               {totalFiles === 1 ? "" : "s"}
-              {needle ? ` · filtered from ${projects.length}` : ""}
+              {dateFilterOn ? ` · ${filterLabel}` : ""}
+              {needle || dateFilterOn ? ` · filtered from ${projects.length}` : ""}
             </div>
             {!shown.length ? (
               <div style={S.emptyCard}>
-                Nothing matches <b>{q}</b>.
+                {needle && dateFilterOn ? (
+                  <>
+                    Nothing matches <b>{q}</b> in <b>{filterLabel}</b>. Try <b>All years</b>, or a
+                    different spelling.
+                  </>
+                ) : needle ? (
+                  <>
+                    Nothing matches <b>{q}</b>. You can search by project name, file name or date —
+                    a day (<b>16</b>), a month (<b>Dec</b>), a year (<b>2026</b>) or a full date
+                    (<b>16/12/2026</b>).
+                  </>
+                ) : (
+                  <>Nothing finished in <b>{filterLabel}</b>.</>
+                )}
               </div>
             ) : null}
             {shown.map((p) => (
@@ -345,6 +445,17 @@ const S: Record<string, React.CSSProperties> = {
   wrap: { maxWidth: 820, margin: "0 auto", padding: 20 },
   lead: { fontSize: 13.5, lineHeight: 1.5, color: "#667085", margin: "0 0 14px" },
   count: { fontSize: 12.5, fontWeight: 800, color: "#475467", margin: "0 0 12px" },
+  dateSelect: {
+    padding: "10px 10px",
+    borderRadius: 10,
+    border: "1px solid #D0D5DD",
+    background: "#fff",
+    cursor: "pointer",
+    fontWeight: 700,
+    fontSize: 13,
+    color: "#344054",
+    outline: "none",
+  },
   empty: { color: "#98A2B3", fontSize: 14, padding: "24px 0", textAlign: "center" },
   emptyCard: {
     background: "#fff",
