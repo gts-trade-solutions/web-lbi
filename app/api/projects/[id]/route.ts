@@ -3,6 +3,7 @@ import { requireAuth } from "../../../../lib/auth";
 import { ensureTrashColumns, ensureStatusColumn } from "../../../../lib/projects-trash";
 import { logActivity } from "../../../../lib/activityLog";
 import { signS3Url } from "../../../../lib/s3";
+import { isLogoMode, LOGO_MODES, normalizeLogoMode } from "../../../../lib/reportLogos";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -35,6 +36,21 @@ async function ensureClientLogoColumn() {
     }
   } catch (e) {
     console.error("[api/projects/:id] ensureClientLogoColumn failed:", e);
+  }
+}
+
+// Lazily add the column that says WHICH logos this project's report prints:
+// both, RACE Innovations' only, the client's only, or none. A project that
+// has never been asked reads as the default - the way the report has always
+// printed - so an older database behaves exactly as before.
+async function ensureLogoModeColumn() {
+  try {
+    const [rows] = await pool.query("SHOW COLUMNS FROM projects LIKE 'logo_mode'");
+    if (!Array.isArray(rows) || rows.length === 0) {
+      await pool.query("ALTER TABLE projects ADD COLUMN logo_mode VARCHAR(16) NULL");
+    }
+  } catch (e) {
+    console.error("[api/projects/:id] ensureLogoModeColumn failed:", e);
   }
 }
 
@@ -103,6 +119,8 @@ export async function PUT(request: Request, context: RouteContext) {
     if (body?.status !== undefined) await ensureStatusColumn();
     // Make sure the client-logo column exists before setting / clearing it.
     if (body?.client_logo_url !== undefined) await ensureClientLogoColumn();
+    // Same for the logo choice.
+    if (body?.logo_mode !== undefined) await ensureLogoModeColumn();
     const columns = await getProjectColumns();
 
     const updates: Record<string, unknown> = {};
@@ -138,6 +156,19 @@ export async function PUT(request: Request, context: RouteContext) {
     if (body?.client_logo_url !== undefined && columns.has("client_logo_url")) {
       const clientLogoUrl = String(body?.client_logo_url || "").trim();
       updates.client_logo_url = clientLogoUrl || null; // empty string clears it
+    }
+
+    if (body?.logo_mode !== undefined && columns.has("logo_mode")) {
+      // Only the four real answers are stored. A value we do not recognise
+      // is refused rather than quietly turned into the default, so a bug
+      // elsewhere can never silently change a report's branding.
+      if (!isLogoMode(body.logo_mode)) {
+        return Response.json(
+          { error: `logo_mode must be one of: ${LOGO_MODES.join(", ")}` },
+          { status: 400 }
+        );
+      }
+      updates.logo_mode = normalizeLogoMode(body.logo_mode);
     }
 
     if (columns.has("last_modified_by")) {

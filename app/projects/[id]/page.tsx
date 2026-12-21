@@ -7,6 +7,7 @@ import {
   SpellCheckFindings,
 } from "../../../components/SpellCheck";
 import { confirmDialog } from "../../../components/ConfirmDialog";
+import RichTextBox from "../../../components/RichTextBox";
 import PhotoAnnotator from "../../../components/PhotoAnnotator";
 import PhotoCropper from "../../../components/PhotoCropper";
 import { formatNeLat, formatNeLon, formatNePair } from "../../../lib/coordFormat";
@@ -26,6 +27,16 @@ import { replacePhotoImage } from "../../../lib/replacePhoto";
 import { photoThumbUrl, showOriginalInstead } from "../../../lib/photoThumb";
 import { findOverlongPoints, STD_PHOTO_H_IN } from "../../../lib/pointTextFit";
 import { useTextFit, TextFitMeter, useFieldCap } from "../../../components/TextFitMeter";
+import {
+  LOGO_MODES,
+  normalizeLogoMode,
+  logoModeLabel,
+  logoModeTitle,
+  logoModeHint,
+  showsClientLogo,
+  showsRaceLogo,
+  type LogoMode,
+} from "../../../lib/reportLogos";
 import { pickStoredLocation } from "../../../lib/pointLocation";
 import {
   pickLat as sharedPickLat,
@@ -60,6 +71,8 @@ type ProjectRow = {
   project_name?: string | null;
   created_at?: string | null;
   client_logo_url?: string | null;
+  /** Which logos the report prints - see lib/reportLogos.ts. */
+  logo_mode?: string | null;
 };
 
 type ReportRow = {
@@ -882,61 +895,6 @@ function parseLatLng(text: string): { lat: number | null; lon: number | null } {
 
 
 // ✅ Category options for new report creation (dropdown + custom)
-// The Conclusion editor's toolbar. Deliberately limited to the formatting the
-// Word export can actually render (see conclusionHtmlToOoxml in
-// lib/reenaTemplateExport.ts) - a font-size or colour button would look like
-// it worked in the box and then vanish from the document.
-const CONCLUSION_TOOLS: Array<
-  | { sep: true }
-  | {
-      cmd: string;
-      label: string;
-      title: string;
-      style?: "b" | "i" | "u" | "s" | "hi";
-      /** Argument for execCommand, e.g. the highlight colour. */
-      value?: string;
-      /**
-       * Run this one with styleWithCSS ON. hiliteColor only works that way
-       * in Chrome; everything else wants it OFF so the browser writes real
-       * <b>/<i>/<u> tags rather than styled spans.
-       */
-      css?: boolean;
-    }
-> = [
-  { cmd: "bold", label: "B", title: "Bold (Ctrl+B)", style: "b" },
-  { cmd: "italic", label: "I", title: "Italic (Ctrl+I)", style: "i" },
-  { cmd: "underline", label: "U", title: "Underline (Ctrl+U)", style: "u" },
-  { cmd: "strikeThrough", label: "S", title: "Strikethrough", style: "s" },
-  { sep: true },
-  {
-    cmd: "hiliteColor",
-    value: "#FFFF00",
-    css: true,
-    label: "\u270E",
-    title: "Highlight the selected text (yellow)",
-    style: "hi",
-  },
-  {
-    cmd: "hiliteColor",
-    value: "transparent",
-    css: true,
-    label: "\u270E\u00D7",
-    title: "Remove the highlight",
-  },
-  { sep: true },
-  { cmd: "insertUnorderedList", label: "• List", title: "Bulleted list" },
-  { cmd: "insertOrderedList", label: "1. List", title: "Numbered list" },
-  { sep: true },
-  { cmd: "justifyLeft", label: "\u2261\u2190", title: "Align left" },
-  { cmd: "justifyCenter", label: "\u2261", title: "Centre" },
-  { cmd: "justifyRight", label: "\u2192\u2261", title: "Align right" },
-  { cmd: "justifyFull", label: "\u2261\u2261", title: "Justify" },
-  { sep: true },
-  { cmd: "removeFormat", label: "\u2715 Format", title: "Clear formatting" },
-  { cmd: "undo", label: "\u21B6", title: "Undo (Ctrl+Z)" },
-  { cmd: "redo", label: "\u21B7", title: "Redo (Ctrl+Y)" },
-];
-
 const CATEGORY_OPTIONS = [
   "Footpath Bridge",
   "Low Tension Cable",
@@ -1751,6 +1709,27 @@ export default function ProjectReportsPage() {
       setClientLogoBusy(false);
     }
   };
+  // Which logos this project's report prints. A project that has never been
+  // asked reads as "both" - exactly how the report printed before there was
+  // a choice - so nothing changes until someone changes it.
+  const logoMode = normalizeLogoMode(project?.logo_mode);
+  const saveLogoMode = async (mode: LogoMode) => {
+    if (!projectId || mode === logoMode) return;
+    try {
+      setClientLogoBusy(true);
+      await apiRequestJson(`/api/projects/${encodeURIComponent(projectId)}`, {
+        method: "PUT",
+        body: JSON.stringify({ logo_mode: mode }),
+      });
+      setProject((p) => (p ? { ...p, logo_mode: mode } : p));
+      toast(`Saved — ${logoModeHint(mode)}`);
+    } catch (e: any) {
+      toast(e?.message || "Could not save the logo choice");
+    } finally {
+      setClientLogoBusy(false);
+    }
+  };
+
   const removeClientLogo = async () => {
     if (!projectId) return;
     try {
@@ -3994,11 +3973,62 @@ export default function ProjectReportsPage() {
               aria-modal="true"
               aria-label="Client logo"
             >
-              <div style={styles.modalTitle}>🏢 Client Logo</div>
+              <div style={styles.modalTitle}>🏢 Report Logos</div>
               <div style={styles.modalHint}>
-                Optional. The client&apos;s logo appears at the <b>top-right</b> of every page of the
-                exported report. The RACE logo stays at the top-left (always included).
+                Which logos print at the top of every page of this project&apos;s report. Ours sits at
+                the <b>top-left</b>, the client&apos;s at the <b>top-right</b>, and the report title
+                stays in the middle whichever you pick.
               </div>
+
+              <div style={{ display: "grid", gap: 8, marginTop: 14 }}>
+                {LOGO_MODES.map((m) => {
+                  const on = logoMode === m;
+                  return (
+                    <button
+                      key={m}
+                      type="button"
+                      onClick={() => saveLogoMode(m)}
+                      disabled={clientLogoBusy}
+                      aria-pressed={on}
+                      style={{
+                        textAlign: "left",
+                        padding: "10px 12px",
+                        borderRadius: 12,
+                        border: `2px solid ${on ? "#111827" : "#EAECF0"}`,
+                        background: on ? "#F9FAFB" : "#fff",
+                        cursor: clientLogoBusy ? "default" : "pointer",
+                        opacity: clientLogoBusy ? 0.7 : 1,
+                      }}
+                    >
+                      <div style={{ fontWeight: 900, fontSize: 13, color: "#101828" }}>
+                        {(on ? "\u25C9 " : "\u25CB ") + logoModeTitle(m)}
+                      </div>
+                      <div style={{ fontWeight: 700, fontSize: 12, color: "#667085", marginTop: 2 }}>
+                        {logoModeHint(m)}
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+
+              {showsClientLogo(logoMode) && !project?.client_logo_url ? (
+                <div
+                  style={{
+                    marginTop: 12,
+                    padding: "10px 12px",
+                    borderRadius: 12,
+                    border: "1px solid #FEC84B",
+                    background: "#FFFAEB",
+                    color: "#B54708",
+                    fontWeight: 800,
+                    fontSize: 12,
+                  }}
+                >
+                  {showsRaceLogo(logoMode)
+                    ? "⚠ This choice includes the client's logo, but none has been uploaded - until one is, only our logo prints."
+                    : "⚠ This choice prints the client's logo alone, but none has been uploaded - until one is, the report prints with no logo."}
+                </div>
+              ) : null}
 
               <input
                 ref={clientLogoInputRef}
@@ -4823,15 +4853,15 @@ export default function ProjectReportsPage() {
               {gaEditorBusy ? "Opening…" : "🖼 GA Drawing"}
             </button>
 
-            {/* ✅ Client logo — optional, shown top-right of the exported report
-                (the RACE logo stays top-left, mandatory). */}
+            {/* ✅ Report logos — ours top-left, the client's top-right, either,
+                or neither. The current choice is on the button. */}
             <button
               style={styles.btnGhost}
               onClick={() => setClientLogoOpen(true)}
               disabled={loading}
-              title="Add the client's logo (shown top-right of the report). The RACE logo stays top-left."
+              title={`Which logos the report prints. ${logoModeHint(logoMode)}`}
             >
-              {project?.client_logo_url ? "🏢 Client Logo ✓" : "🏢 Client Logo"}
+              {`🏢 Logos: ${logoModeLabel(logoMode)}`}
             </button>
 
             <button
@@ -8186,32 +8216,6 @@ function RouteSetupModal({
   const [soBodyTouched, setSoBodyTouched] = useState(false);
   const soBodyRef = useRef<HTMLDivElement | null>(null);
 
-  // Same toolbar mechanism as the Conclusion box — see runConclusionCmd for
-  // why the command must not write back to React state mid-edit.
-  const runSoBodyCmd = (cmd: string, value?: string, useCss?: boolean) => {
-    const el = soBodyRef.current;
-    if (!el) return;
-    el.focus();
-    try {
-      document.execCommand("styleWithCSS", false, useCss ? "true" : "false");
-    } catch {
-      /* tags are the default anyway */
-    }
-    try {
-      document.execCommand(cmd, false, value);
-    } catch {
-      /* a refused command is a no-op */
-    }
-    if (useCss) {
-      try {
-        document.execCommand("styleWithCSS", false, "false");
-      } catch {
-        /* ignore */
-      }
-    }
-    if (!soBodyTouched) setSoBodyTouched(true);
-  };
-
   // The automatic wording for the current four values.
   const autoRouteSummaryHtml = () =>
     buildStandardRouteSummaryHtml({
@@ -8362,228 +8366,6 @@ function RouteSetupModal({
       if (conclusionImgInputRef.current) conclusionImgInputRef.current.value = "";
     }
   };
-
-  // Apply a toolbar command to the current selection in the Conclusion box.
-  // document.execCommand is the only API a plain contentEditable has for
-  // this; it is deprecated but every browser still implements it, and it is
-  // what a lightweight in-page editor uses.
-  const runConclusionCmd = (cmd: string, value?: string, useCss?: boolean) => {
-    const el = conclusionRef.current;
-    if (!el) return;
-    el.focus();
-    try {
-      // Normally false, so the browser emits <b>/<i>/<u> TAGS rather than
-      // <span style>. Highlighting is the exception: hiliteColor only
-      // works with CSS styling on, and the export reads the background
-      // colour off the span it produces.
-      document.execCommand("styleWithCSS", false, useCss ? "true" : "false");
-    } catch {
-      /* not supported - the tags are the default anyway */
-    }
-    try {
-      document.execCommand(cmd, false, value);
-    } catch {
-      /* a command the browser refuses is a no-op, never a crash */
-    }
-    if (useCss) {
-      try {
-        // Leave the editor back on tag mode for the next command.
-        document.execCommand("styleWithCSS", false, "false");
-      } catch {
-        /* ignore */
-      }
-    }
-    // Deliberately NOT setConclusionHtml here: the box renders from that
-    // state via dangerouslySetInnerHTML, so writing it back mid-edit would
-    // re-set innerHTML and throw the caret to the start. onBlur captures the
-    // html, and the save reads conclusionRef.current.innerHTML directly.
-    if (!conclusionTouched) setConclusionTouched(true);
-  };
-  // ---- Tables in the Conclusion -------------------------------------
-  //
-  // The report's Conclusion often carries a small table - cargo length,
-  // width and payload with and against civil works. Until now the only
-  // way to get one was to paste it in from Word; there was no way to
-  // make one here, and no way to take one out again.
-  //
-  // execCommand has no table support in any browser, so these work on
-  // the box's own HTML. They deliberately do NOT write the result back
-  // into React state: the box renders from that state, so setting it
-  // mid-edit would replace the HTML under the cursor and throw the
-  // cursor to the top. Leaving the box captures the edit, and saving
-  // reads the box directly.
-
-  // Borders have to be on the TABLE tag as well as the cells: the Word
-  // converter decides whether to draw lines by looking for border="1"
-  // or a solid border in the markup.
-  const CONC_CELL_CSS = "border:1px solid #BFC6CF;padding:6px 8px;vertical-align:top";
-  const CONC_HEAD_CSS =
-    "border:1px solid #BFC6CF;padding:6px 8px;background:#F2F4F7;text-align:left";
-
-  /** The table cell the cursor is sitting in, if it is in one. */
-  const conclusionCellAt = (): HTMLTableCellElement | null => {
-    const el = conclusionRef.current;
-    if (!el) return null;
-    const sel = typeof window !== "undefined" ? window.getSelection() : null;
-    if (!sel || sel.rangeCount === 0) return null;
-    let node: Node | null = sel.getRangeAt(0).startContainer;
-    while (node && node !== el) {
-      const tag = (node as HTMLElement).tagName;
-      if (tag === "TD" || tag === "TH") return node as HTMLTableCellElement;
-      node = node.parentNode;
-    }
-    return null;
-  };
-
-  const conclusionTableAt = () => {
-    const el = conclusionRef.current;
-    const cell = conclusionCellAt();
-    if (!el || !cell) return null;
-    const row = cell.parentElement as HTMLTableRowElement | null;
-    const table = cell.closest("table") as HTMLTableElement | null;
-    // Only ever touch a table inside this box.
-    if (!row || !table || !el.contains(table)) return null;
-    return { cell, row, table };
-  };
-
-  const needCursorInTable = () => {
-    toast("Click inside the table first, then use this button.");
-  };
-
-  const afterTableEdit = () => {
-    conclusionRef.current?.focus();
-    if (!conclusionTouched) setConclusionTouched(true);
-  };
-
-  const insertConclusionTable = () => {
-    const el = conclusionRef.current;
-    if (!el) return;
-    el.focus();
-    const cols = 3;
-    const head = Array.from(
-      { length: cols },
-      (_, i) => `<th style="${CONC_HEAD_CSS}">Heading ${i + 1}</th>`
-    ).join("");
-    const blank =
-      "<tr>" +
-      Array.from({ length: cols }, () => `<td style="${CONC_CELL_CSS}"><br></td>`).join("") +
-      "</tr>";
-    const html =
-      `<table border="1" style="border-collapse:collapse;width:100%;margin:8px 0">` +
-      `<tbody><tr>${head}</tr>${blank}${blank}</tbody></table>` +
-      // Somewhere to carry on typing: a table at the very end of a
-      // contentEditable box leaves nowhere to put the cursor after it.
-      "<p><br></p>";
-    try {
-      document.execCommand("insertHTML", false, html);
-    } catch {
-      el.insertAdjacentHTML("beforeend", html);
-    }
-    if (!conclusionTouched) setConclusionTouched(true);
-  };
-
-  const conclusionAddRow = () => {
-    const t = conclusionTableAt();
-    if (!t) return needCursorInTable();
-    const tr = document.createElement("tr");
-    for (let i = 0; i < t.row.cells.length; i += 1) {
-      const td = document.createElement("td");
-      td.setAttribute("style", CONC_CELL_CSS);
-      td.innerHTML = "<br>";
-      tr.appendChild(td);
-    }
-    t.row.parentNode?.insertBefore(tr, t.row.nextSibling);
-    afterTableEdit();
-  };
-
-  const conclusionAddColumn = () => {
-    const t = conclusionTableAt();
-    if (!t) return needCursorInTable();
-    const at = t.cell.cellIndex;
-    Array.from(t.table.rows).forEach((r) => {
-      // A heading row keeps heading cells, so the new column gets a
-      // heading at the top and plain cells below it.
-      const isHead = !!r.cells[0] && r.cells[0].tagName === "TH";
-      const c = document.createElement(isHead ? "th" : "td");
-      c.setAttribute("style", isHead ? CONC_HEAD_CSS : CONC_CELL_CSS);
-      c.innerHTML = isHead ? "Heading" : "<br>";
-      r.insertBefore(c, r.cells[at + 1] || null);
-    });
-    afterTableEdit();
-  };
-
-  const conclusionDeleteRow = () => {
-    const t = conclusionTableAt();
-    if (!t) return needCursorInTable();
-    // Taking the last row away would leave an invisible empty table
-    // behind, which is worse than nothing.
-    if (t.table.rows.length <= 1) {
-      t.table.remove();
-      afterTableEdit();
-      return;
-    }
-    t.row.remove();
-    afterTableEdit();
-  };
-
-  const conclusionDeleteColumn = () => {
-    const t = conclusionTableAt();
-    if (!t) return needCursorInTable();
-    const at = t.cell.cellIndex;
-    if (t.row.cells.length <= 1) {
-      t.table.remove();
-      afterTableEdit();
-      return;
-    }
-    Array.from(t.table.rows).forEach((r) => {
-      if (r.cells[at]) r.deleteCell(at);
-    });
-    afterTableEdit();
-  };
-
-  const conclusionDeleteTable = async () => {
-    const t = conclusionTableAt();
-    if (!t) return needCursorInTable();
-    const ok = await confirmDialog("Remove this table from the Conclusion?", {
-      confirmText: "Remove table",
-    });
-    if (!ok) return;
-    t.table.remove();
-    afterTableEdit();
-  };
-
-  const CONCLUSION_TABLE_TOOLS: Array<{
-    label: string;
-    title: string;
-    run: () => void;
-    danger?: boolean;
-  }> = [
-    {
-      label: "\u229E Table",
-      title: "Put a table here (3 columns, with a heading row)",
-      run: insertConclusionTable,
-    },
-    { label: "+ Row", title: "Add a row below the one the cursor is in", run: conclusionAddRow },
-    { label: "+ Col", title: "Add a column to the right of the cursor", run: conclusionAddColumn },
-    {
-      label: "\u2212 Row",
-      title: "Delete the row the cursor is in",
-      run: conclusionDeleteRow,
-      danger: true,
-    },
-    {
-      label: "\u2212 Col",
-      title: "Delete the column the cursor is in",
-      run: conclusionDeleteColumn,
-      danger: true,
-    },
-    {
-      label: "\uD83D\uDDD1 Table",
-      title: "Remove the whole table the cursor is in",
-      run: conclusionDeleteTable,
-      danger: true,
-    },
-  ];
 
   // True once the user has typed in the Conclusion (or a saved one was loaded):
   // From→To changes then no longer overwrite it.
@@ -9715,94 +9497,21 @@ function RouteSetupModal({
               </button>
             </div>
             <div style={styles.modalNote}>
-              <b>Edit it like a Word document</b> — select text and use the buttons for bold,
-              italic, underline, lists and alignment. Everything here comes out the same way in
+              <b>Edit it like a Word document</b> — select the words and use the toolbar for the
+              font, the size, bold, italic, underline, colour, lists, alignment and tables.
+              Pasting from Word keeps its formatting. Everything here comes out the same way in
               the Word and PDF report, under the <b>OBSERVATIONS</b> heading.
             </div>
 
-            {/* Same toolbar as the Conclusion: only formatting the export renders. */}
-            <div
-              style={{
-                display: "flex",
-                flexWrap: "wrap",
-                gap: 4,
-                alignItems: "center",
-                border: "1px solid #D0D5DD",
-                borderBottom: "none",
-                borderRadius: "16px 16px 0 0",
-                background: "#F9FAFB",
-                padding: "7px 10px",
-                marginBottom: -8,
-              }}
-            >
-              {CONCLUSION_TOOLS.map((t, i) =>
-                "sep" in t ? (
-                  <span
-                    key={`rssep${i}`}
-                    style={{ width: 1, alignSelf: "stretch", background: "#E5E7EB", margin: "0 5px" }}
-                  />
-                ) : (
-                  <button
-                    key={`rs-${t.cmd}-${t.value || ""}`}
-                    type="button"
-                    title={t.title}
-                    aria-label={t.title}
-                    onMouseDown={(e) => {
-                      e.preventDefault();
-                      runSoBodyCmd(t.cmd, t.value, t.css);
-                    }}
-                    style={{
-                      minWidth: 32,
-                      padding: "4px 8px",
-                      borderRadius: 8,
-                      border: "1px solid #E5E7EB",
-                      // The highlighter button wears its own colour.
-                      background: t.style === "hi" ? "#FEF08A" : "#fff",
-                      color: "#344054",
-                      fontSize: 13,
-                      fontWeight: t.style === "b" ? 900 : 700,
-                      fontStyle: t.style === "i" ? "italic" : "normal",
-                      textDecoration:
-                        t.style === "u"
-                          ? "underline"
-                          : t.style === "s"
-                            ? "line-through"
-                            : "none",
-                      cursor: "pointer",
-                      lineHeight: 1.4,
-                    }}
-                  >
-                    {t.label}
-                  </button>
-                )
-              )}
-            </div>
-            <div
-              ref={soBodyRef}
-              contentEditable
-              suppressContentEditableWarning
-              onInput={() => {
-                if (!soBodyTouched) setSoBodyTouched(true);
-              }}
-              onBlur={(e) => {
-                // Capture into state so the text survives leaving this step
-                // (the box unmounts) and is there when saving from Review.
-                setSoBodyHtml((e.currentTarget as HTMLDivElement).innerHTML);
-              }}
-              style={{
-                border: "1px solid #D0D5DD",
-                borderRadius: "0 0 16px 16px",
-                background: "#fff",
-                padding: 16,
-                maxHeight: 300,
-                minHeight: 150,
-                overflow: "auto",
-                fontSize: 13,
-                lineHeight: 1.5,
-                color: "#1F2937",
-                outline: "none",
-              }}
-              dangerouslySetInnerHTML={{ __html: soBodyHtml || autoRouteSummaryHtml() }}
+            <RichTextBox
+              html={soBodyHtml || autoRouteSummaryHtml()}
+              innerRef={soBodyRef}
+              onHtml={setSoBodyHtml}
+              onTouched={() => setSoBodyTouched(true)}
+              tables
+              minHeight={150}
+              maxHeight={300}
+              ariaLabel="Route Summary text"
             />
           </div>
         )}
@@ -10026,129 +9735,14 @@ function RouteSetupModal({
             <div style={styles.modalNote}>
               Starts from the standard RACE certification (auto-filled with{" "}
               <b>{fromLabel || "[From]"} → {toLabel || "[To]"}</b>). <b>Edit it like a Word
-              document</b> — select text and use the buttons below for bold, italic,
-              underline, lists and alignment. Everything on this toolbar comes out the
-              same way in the Word and PDF report.
+              document</b> — select the words and use the toolbar for the font, the size,
+              bold, italic, underline, colour, lists, alignment and tables. Pasting from Word
+              keeps its formatting. Everything on this toolbar comes out the same way in the
+              Word and PDF report.
             </div>
 
             {/* Word-style toolbar. Every button here is formatting the export
                 renders, so what you see is what the report gets. */}
-            <div
-              style={{
-                display: "flex",
-                flexWrap: "wrap",
-                gap: 4,
-                alignItems: "center",
-                border: "1px solid #D0D5DD",
-                borderBottom: "none",
-                borderRadius: "16px 16px 0 0",
-                // The step is a grid with gap 8; pull the toolbar flush onto the box.
-                marginBottom: -8,
-                background: "#F9FAFB",
-                padding: "7px 10px",
-              }}
-            >
-              {CONCLUSION_TOOLS.map((t, i) =>
-                "sep" in t ? (
-                  <span
-                    key={`sep${i}`}
-                    style={{ width: 1, alignSelf: "stretch", background: "#E5E7EB", margin: "0 5px" }}
-                  />
-                ) : (
-                  <button
-                    key={`${t.cmd}-${t.value || ""}`}
-                    type="button"
-                    title={t.title}
-                    aria-label={t.title}
-                    // onMouseDown + preventDefault: a plain onClick would move
-                    // focus to the button first and the browser would drop the
-                    // text selection the command is supposed to act on.
-                    onMouseDown={(e) => {
-                      e.preventDefault();
-                      runConclusionCmd(t.cmd, t.value, t.css);
-                    }}
-                    style={{
-                      minWidth: 32,
-                      padding: "4px 8px",
-                      borderRadius: 8,
-                      border: "1px solid #E5E7EB",
-                      // The highlighter button wears its own colour.
-                      background: t.style === "hi" ? "#FEF08A" : "#fff",
-                      color: "#344054",
-                      fontSize: 13,
-                      fontWeight: t.style === "b" ? 900 : 700,
-                      fontStyle: t.style === "i" ? "italic" : "normal",
-                      textDecoration:
-                        t.style === "u"
-                          ? "underline"
-                          : t.style === "s"
-                            ? "line-through"
-                            : "none",
-                      cursor: "pointer",
-                      lineHeight: 1.4,
-                    }}
-                  >
-                    {t.label}
-                  </button>
-                )
-              )}
-              <span
-                style={{ width: 1, alignSelf: "stretch", background: "#E5E7EB", margin: "0 5px" }}
-              />
-              {/* Tables. execCommand cannot make one, so these act on the box's
-                  own HTML - see insertConclusionTable and the helpers with it. */}
-              {CONCLUSION_TABLE_TOOLS.map((t) => (
-                <button
-                  key={t.label}
-                  type="button"
-                  title={t.title}
-                  aria-label={t.title}
-                  // Same as the buttons above: keep the cursor where it is, or
-                  // the command has no cell to act on.
-                  onMouseDown={(e) => {
-                    e.preventDefault();
-                    t.run();
-                  }}
-                  style={{
-                    minWidth: 32,
-                    padding: "4px 8px",
-                    borderRadius: 8,
-                    border: "1px solid " + (t.danger ? "#FDA29B" : "#E5E7EB"),
-                    background: t.danger ? "#FEF3F2" : "#fff",
-                    color: t.danger ? "#B42318" : "#344054",
-                    fontSize: 13,
-                    fontWeight: 700,
-                    cursor: "pointer",
-                    lineHeight: 1.4,
-                    whiteSpace: "nowrap",
-                  }}
-                >
-                  {t.label}
-                </button>
-              ))}
-              <span
-                style={{ width: 1, alignSelf: "stretch", background: "#E5E7EB", margin: "0 5px" }}
-              />
-              <button
-                type="button"
-                onClick={() => conclusionImgInputRef.current?.click()}
-                disabled={conclusionImgBusy}
-                title="Put a picture in the conclusion (optional)"
-                style={{
-                  padding: "4px 10px",
-                  borderRadius: 8,
-                  border: "1px solid #E5E7EB",
-                  background: "#fff",
-                  color: "#344054",
-                  fontSize: 13,
-                  fontWeight: 700,
-                  cursor: conclusionImgBusy ? "wait" : "pointer",
-                  lineHeight: 1.4,
-                }}
-              >
-                {conclusionImgBusy ? "Uploading…" : "🖼 Image"}
-              </button>
-            </div>
             <input
               ref={conclusionImgInputRef}
               type="file"
@@ -10156,32 +9750,36 @@ function RouteSetupModal({
               style={{ display: "none" }}
               onChange={(e) => addConclusionImage(e.target.files?.[0] || null)}
             />
-            <div
-              ref={conclusionRef}
-              contentEditable
-              suppressContentEditableWarning
-              onInput={() => {
-                if (!conclusionTouched) setConclusionTouched(true);
-              }}
-              onBlur={(e) => {
-                // Capture edits into state so they survive leaving this step
-                // (the box unmounts) and are available when saving from Review.
-                setConclusionHtml((e.currentTarget as HTMLDivElement).innerHTML);
-              }}
-              style={{
-                border: "1px solid #D0D5DD",
-                borderRadius: "0 0 16px 16px",
-                background: "#fff",
-                padding: 16,
-                maxHeight: 360,
-                minHeight: 200,
-                overflow: "auto",
-                fontSize: 13,
-                lineHeight: 1.5,
-                color: "#1F2937",
-                outline: "none",
-              }}
-              dangerouslySetInnerHTML={{ __html: conclusionHtml }}
+            <RichTextBox
+              html={conclusionHtml}
+              innerRef={conclusionRef}
+              onHtml={setConclusionHtml}
+              onTouched={() => setConclusionTouched(true)}
+              tables
+              minHeight={200}
+              maxHeight={360}
+              ariaLabel="Conclusion text"
+              extraTools={
+                <button
+                  type="button"
+                  onClick={() => conclusionImgInputRef.current?.click()}
+                  disabled={conclusionImgBusy}
+                  title="Put a picture in the conclusion (optional)"
+                  style={{
+                    padding: "4px 10px",
+                    borderRadius: 8,
+                    border: "1px solid #E5E7EB",
+                    background: "#fff",
+                    color: "#344054",
+                    fontSize: 13,
+                    fontWeight: 700,
+                    cursor: conclusionImgBusy ? "wait" : "pointer",
+                    lineHeight: 1.4,
+                  }}
+                >
+                  {conclusionImgBusy ? "Uploading…" : "🖼 Image"}
+                </button>
+              }
             />
           </div>
         )}

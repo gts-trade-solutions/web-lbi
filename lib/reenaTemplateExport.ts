@@ -12,10 +12,19 @@ import { formatNeLat, formatNeLon } from "./coordFormat";
 import { getCategoryDisplayName, normalizeCategory, type StageSummaryRow } from "./categoryDisplay";
 import { STANDARD_HINDRANCE_ROWS, STANDARD_HINDRANCE_CONSIDERATIONS, buildStandardConclusionHtml } from "./standardReportText";
 import { findPhotoEdgeTrim } from "./photoEdgeTrim";
+// The editing boxes and the export agree on how a size and a typeface are
+// written down, so what the screen shows is what the report prints.
+import { cssFontFamily, cssSizeToPt, fontTagSizeToPt } from "./richText";
 import {
   pickStoredLocation,
   hasNonLatinScript as sharedHasNonLatinScript,
 } from "./pointLocation";
+import {
+  normalizeLogoMode,
+  showsRaceLogo,
+  showsClientLogo,
+  logoModeLabel,
+} from "./reportLogos";
 import { ownKm as sharedOwnKm } from "./pointKm";
 import { pickLat, pickLon as pickLng } from "./pointCoords";
 
@@ -1851,6 +1860,44 @@ function stripHtml(input: string) {
 // neatly-formatted Conclusion & Certification body (see conclusionHtmlToOoxml).
 const CONCLUSION_SENTINEL = "RACE_CONCLUSION_BODY_PLACEHOLDER_X7";
 
+/**
+ * Two later passes make the whole report one typeface and one 16pt body
+ * size. That is right for everything the app writes itself, and wrong for
+ * the words a person sized or re-fonted by hand in the Conclusion or the
+ * Route Summary box: their choice would be flattened on the way out, which
+ * is exactly the complaint that "the size of the words cannot be changed".
+ *
+ * So the text built from those boxes is fenced off with ordinary XML
+ * comments, the two passes skip what is between the fences, and the fences
+ * are taken out again afterwards. Comments are valid anywhere in the
+ * markup, so even if one were ever left behind the report still opens.
+ */
+const KEEP_FORMAT_OPEN = "<!--RACE_KEEP_FORMAT-->";
+const KEEP_FORMAT_CLOSE = "<!--/RACE_KEEP_FORMAT-->";
+
+/** Run `fn` over everything EXCEPT the fenced-off parts. */
+function outsideKeptFormatting(xml: string, fn: (part: string) => string): string {
+  const src = String(xml || "");
+  if (src.indexOf(KEEP_FORMAT_OPEN) === -1) return fn(src);
+  let out = "";
+  let at = 0;
+  for (;;) {
+    const open = src.indexOf(KEEP_FORMAT_OPEN, at);
+    if (open === -1) { out += fn(src.slice(at)); break; }
+    out += fn(src.slice(at, open));
+    const close = src.indexOf(KEEP_FORMAT_CLOSE, open);
+    if (close === -1) { out += src.slice(open); break; }
+    out += src.slice(open, close + KEEP_FORMAT_CLOSE.length);
+    at = close + KEEP_FORMAT_CLOSE.length;
+  }
+  return out;
+}
+
+/** Take the fences out once the passes that mind them have run. */
+function dropKeepFormatFences(xml: string): string {
+  return String(xml || "").split(KEEP_FORMAT_OPEN).join("").split(KEEP_FORMAT_CLOSE).join("");
+}
+
 // Make an inline text slice XML-safe for a <w:t>. A user-EDITED conclusion
 // (contentEditable) can contain stray tags (<span>, <div>, <font>…), HTML
 // entities, or a lone "&"/"<".
@@ -1883,6 +1930,10 @@ type ConclusionFmt = {
   hi: string;
   /** Text colour, as RRGGBB. Empty = the default body colour. */
   fg: string;
+  /** Size in half-points, as Word counts them. 0 = the section's own size. */
+  sz: number;
+  /** Typeface. Empty = the report's own font. */
+  font: string;
 };
 
 /** Word's named highlight colours, so a marker reads as a marker in Word. */
@@ -1933,18 +1984,42 @@ function cssColorToHex(value: string): string {
   return "";
 }
 
-/** Read background / text colour off a <span>, <font> or <mark> tag. */
-function inlineColorsOf(tag: string, attrs: string): { hi: string; fg: string } {
-  if (tag === "mark") return { hi: "FFFF00", fg: "" };
+/**
+ * Everything a <span>, <font> or <mark> can say about the words inside it:
+ * the colours, the point size and the typeface. The size and the typeface
+ * are what the editor's Size and Font boxes write, so the report prints the
+ * words at the size they are shown at.
+ */
+function inlineStyleOf(
+  tag: string,
+  attrs: string
+): { hi: string; fg: string; sz: number; font: string } {
+  if (tag === "mark") return { hi: "FFFF00", fg: "", sz: 0, font: "" };
   const a = String(attrs || "");
   const bg = a.match(/background(?:-color)?\s*:\s*([^;"']+)/i);
   // The leading boundary stops this matching the "color" inside
   // "background-color".
   const fg = a.match(/(?:^|[;\s"'])color\s*:\s*([^;"']+)/i);
   const fgAttr = a.match(/\bcolor\s*=\s*["']?([^"'\s>]+)/i);
+
+  // Word counts in half-points, so 14pt is 28.
+  const sizeCss = a.match(/font-size\s*:\s*([^;"']+)/i);
+  const sizeAttr = a.match(/\bsize\s*=\s*["']?([1-7])\b/i);
+  const pt = sizeCss
+    ? cssSizeToPt(sizeCss[1])
+    : sizeAttr
+      ? fontTagSizeToPt(Number(sizeAttr[1]))
+      : 0;
+
+  const famCss = a.match(/font-family\s*:\s*([^;"']+)/i);
+  const famAttr = a.match(/\bface\s*=\s*["']([^"']+)["']/i);
+  const font = cssFontFamily(famCss ? famCss[1] : famAttr ? famAttr[1] : "");
+
   return {
     hi: bg ? cssColorToHex(bg[1]) : "",
     fg: fg ? cssColorToHex(fg[1]) : fgAttr ? cssColorToHex(fgAttr[1]) : "",
+    sz: pt ? Math.round(pt * 2) : 0,
+    font,
   };
 }
 
@@ -1976,31 +2051,50 @@ function conclusionInlineRunsToOoxml(
         ? `<w:highlight w:val="${named}"/>`
         : `<w:shd w:val="clear" w:color="auto" w:fill="${f.hi}"/>`
       : "";
+    // A size set in the editor wins over the section's own size, which is
+    // what a person means by choosing one.
+    const size = f.sz > 0 ? f.sz : sz;
+    // cssFontFamily already refuses anything but letters, digits and a few
+    // punctuation marks; & and ' are the two of those XML minds.
+    const face = f.font ? f.font.replace(/&/g, "&amp;").replace(/'/g, "&apos;") : "";
+    const rFonts = face
+      ? `<w:rFonts w:ascii="${face}" w:hAnsi="${face}" w:cs="${face}"/>`
+      : "";
     return (
       `<w:r><w:rPr>` +
+      rFonts +
       (f.b ? "<w:b/><w:bCs/>" : "") +
       (f.i ? "<w:i/><w:iCs/>" : "") +
       (f.u ? '<w:u w:val="single"/>' : "") +
       (f.s ? "<w:strike/>" : "") +
       highlight +
-      `<w:color w:val="${f.fg || "111111"}"/><w:sz w:val="${sz}"/><w:szCs w:val="${sz}"/></w:rPr>` +
+      `<w:color w:val="${f.fg || "111111"}"/><w:sz w:val="${size}"/><w:szCs w:val="${size}"/></w:rPr>` +
       `<w:t xml:space="preserve">${safe}</w:t></w:r>`
     );
   };
   let out = "";
-  const fmt: ConclusionFmt = { b: false, i: false, u: false, s: false, hi: "", fg: "" };
-  // <span>/<font>/<mark> nest and each may set a colour, so they need a
-  // stack rather than a flag: closing the inner one must restore the outer.
-  const colorStack: Array<{ hi: string; fg: string }> = [];
+  const fmt: ConclusionFmt = {
+    b: false, i: false, u: false, s: false, hi: "", fg: "", sz: 0, font: "",
+  };
+  // <span>/<font>/<mark> nest and each may set a colour, a size or a
+  // typeface, so they need a stack rather than a flag: closing the inner
+  // one must restore the outer.
+  const styleStack: Array<{ hi: string; fg: string; sz: number; font: string }> = [];
   const applyStack = () => {
     let hi = "";
     let fg = "";
-    for (const c of colorStack) {
+    let sz = 0;
+    let font = "";
+    for (const c of styleStack) {
       if (c.hi) hi = c.hi;
       if (c.fg) fg = c.fg;
+      if (c.sz) sz = c.sz;
+      if (c.font) font = c.font;
     }
     fmt.hi = hi;
     fmt.fg = fg;
+    fmt.sz = sz;
+    fmt.font = font;
   };
   let last = 0;
   // Attributes are allowed on the tag (<b style=...> from a paste). The
@@ -2024,8 +2118,8 @@ function conclusionInlineRunsToOoxml(
     else if (tag === "em" || tag === "i") fmt.i = open;
     else if (tag === "u") fmt.u = open;
     else if (tag === "mark" || tag === "span" || tag === "font") {
-      if (open) colorStack.push(inlineColorsOf(tag, m[2] || ""));
-      else colorStack.pop();
+      if (open) styleStack.push(inlineStyleOf(tag, m[2] || ""));
+      else styleStack.pop();
       applyStack();
     } else fmt.s = open; // s / strike / del
     last = tokenRe.lastIndex;
@@ -2279,7 +2373,9 @@ function conclusionBlocksToOoxml(
   return out.join("");
 }
 
-function conclusionHtmlToOoxml(
+// Exported so the mapping from the editing box to Word can be checked on
+// its own, without building a whole report.
+export function conclusionHtmlToOoxml(
   html: string,
   sizeHalfPoints = 32,
   images?: ConclusionImages
@@ -2290,7 +2386,9 @@ function conclusionHtmlToOoxml(
   const BODY = sizeHalfPoints;
   const src = String(html || "");
   const built = conclusionBlocksToOoxml(src, BODY, images);
-  if (built) return built;
+  // Fenced so a size or a typeface chosen in the box survives the two
+  // whole-document passes further down - see KEEP_FORMAT_OPEN.
+  if (built) return KEEP_FORMAT_OPEN + built + KEEP_FORMAT_CLOSE;
 
   // Unknown markup → split the stripped text on blank lines so it is at least
   // readable rather than one wall of text.
@@ -2309,7 +2407,7 @@ function conclusionHtmlToOoxml(
         `<w:t xml:space="preserve">${safe}</w:t></w:r></w:p>`
     );
   }
-  return paras.join("");
+  return paras.length ? KEEP_FORMAT_OPEN + paras.join("") + KEEP_FORMAT_CLOSE : "";
 }
 function formatDateDDMMYYYYDot(d = new Date()) {
   const dd = String(d.getDate()).padStart(2, "0");
@@ -10112,15 +10210,20 @@ export async function generateReenaDocx(options: ExportOptions): Promise<ExportR
       // this crushed the title down to 16pt. Only smaller/varied body text is
       // brought up/down to a uniform 16pt. Runs with no explicit size inherit
       // 16pt via the styles.xml patch below.
+      // A size the person set in the Conclusion or Route Summary box is
+      // their decision and is left exactly as they set it; everything the
+      // app writes itself still comes out at one size.
       let uniformSizeCount = 0;
-      xml = xml.replace(
-        /<w:sz(Cs)?\s+w:val="([^"]+)"\s*\/>/g,
-        (_m: string, cs: string | undefined, val: string) => {
-          const n = parseInt(val, 10);
-          if (Number.isFinite(n) && n > 32) return _m; // keep titles/headings
-          uniformSizeCount += 1;
-          return `<w:sz${cs || ""} w:val="32"/>`;
-        }
+      xml = outsideKeptFormatting(xml, (part) =>
+        part.replace(
+          /<w:sz(Cs)?\s+w:val="([^"]+)"\s*\/>/g,
+          (_m: string, cs: string | undefined, val: string) => {
+            const n = parseInt(val, 10);
+            if (Number.isFinite(n) && n > 32) return _m; // keep titles/headings
+            uniformSizeCount += 1;
+            return `<w:sz${cs || ""} w:val="32"/>`;
+          }
+        )
       );
       console.log("[DOCX UNIFORM 16PT]", { runsResized: uniformSizeCount });
 
@@ -10466,25 +10569,39 @@ export async function generateReenaDocx(options: ExportOptions): Promise<ExportR
       right: "Page {PAGE}",
     });
 
-    // ---- Header rebuild: logo only (top-left, 2.2" wide, aspect-ratio preserved) ----
+    // ---- Header rebuild: the page title, and whichever logos the project
+    // prints (see lib/reportLogos.ts). The header is written whatever the
+    // answer - it carries the title and the watermark as well - so a report
+    // with no logo at all is still a complete report.
     let headerPatched = 0;
     try {
+      const logoMode = normalizeLogoMode((projectRow as any)?.logo_mode);
+      const wantRaceLogo = showsRaceLogo(logoMode);
+      const wantClientLogo = showsClientLogo(logoMode);
       const LOGO_PATH = path.join(process.cwd(), "public", "images", "logo_v2.png");
-      const logoBuffer = await fs.readFile(LOGO_PATH).catch(() => null);
-      if (logoBuffer && logoBuffer.length > 0) {
-        const logoMediaName = "word/media/race_logo.png";
-        renderedZip.file(logoMediaName, logoBuffer);
+      const logoBuffer = wantRaceLogo
+        ? await fs.readFile(LOGO_PATH).catch(() => null)
+        : null;
+      if (wantRaceLogo && !(logoBuffer && logoBuffer.length > 0)) {
+        console.warn("[CLIENT DOCX HEADER] logo file not found at", LOGO_PATH);
+      }
+      {
+        const raceLogo = logoBuffer && logoBuffer.length > 0 ? logoBuffer : null;
+        if (raceLogo) {
+          const logoMediaName = "word/media/race_logo.png";
+          renderedZip.file(logoMediaName, raceLogo);
 
-        // Ensure [Content_Types].xml has a PNG extension entry.
-        const ctFile = renderedZip.file("[Content_Types].xml");
-        if (ctFile) {
-          let ctXml = ctFile.asText();
-          if (!ctXml.includes('Extension="png"')) {
-            ctXml = ctXml.replace(
-              "</Types>",
-              `<Default Extension="png" ContentType="image/png"/></Types>`
-            );
-            renderedZip.file("[Content_Types].xml", ctXml);
+          // Ensure [Content_Types].xml has a PNG extension entry.
+          const ctFile = renderedZip.file("[Content_Types].xml");
+          if (ctFile) {
+            let ctXml = ctFile.asText();
+            if (!ctXml.includes('Extension="png"')) {
+              ctXml = ctXml.replace(
+                "</Types>",
+                `<Default Extension="png" ContentType="image/png"/></Types>`
+              );
+              renderedZip.file("[Content_Types].xml", ctXml);
+            }
           }
         }
 
@@ -10505,10 +10622,10 @@ export async function generateReenaDocx(options: ExportOptions): Promise<ExportR
         let logoEmuW = Math.round(3.0 * EMU_PER_INCH); // fallback width
         let aspectSource: "sharp" | "png-parser" | "fallback" = "fallback";
         let aspectRatio: number | null = null;
-        const sharp = getSharp();
-        if (sharp) {
+        const sharp = raceLogo ? getSharp() : null;
+        if (sharp && raceLogo) {
           try {
-            const meta = await sharp(logoBuffer).metadata();
+            const meta = await sharp(raceLogo).metadata();
             if (meta.width && meta.height && meta.width > 0) {
               aspectRatio = meta.height / meta.width;
               aspectSource = "sharp";
@@ -10517,10 +10634,10 @@ export async function generateReenaDocx(options: ExportOptions): Promise<ExportR
             console.warn("[CLIENT DOCX HEADER] sharp metadata failed, will try PNG parser:", metaErr);
           }
         }
-        if (aspectRatio === null) {
+        if (aspectRatio === null && raceLogo) {
           // sharp unavailable or threw → use the native PNG dimension
           // parser. The logo IS a PNG so this is reliable.
-          const dims = readPngDimensions(logoBuffer);
+          const dims = readPngDimensions(raceLogo);
           if (dims && dims.width > 0) {
             aspectRatio = dims.height / dims.width;
             aspectSource = "png-parser";
@@ -10559,7 +10676,9 @@ export async function generateReenaDocx(options: ExportOptions): Promise<ExportR
         let clientEmuW = 0;
         let clientEmuH = 0;
         try {
-          const clientLogoUrl = String((projectRow as any)?.client_logo_url || "").trim();
+          const clientLogoUrl = wantClientLogo
+            ? String((projectRow as any)?.client_logo_url || "").trim()
+            : "";
           if (clientLogoUrl) {
             const fetched = await fetchImageBuffer(clientLogoUrl, "clientLogo");
             if (fetched?.buffer && fetched.buffer.length > 0) {
@@ -10638,6 +10757,10 @@ export async function generateReenaDocx(options: ExportOptions): Promise<ExportR
         // Title appears here on EVERY page so the body never needs a
         // separate title paragraph (no body-level title duplication).
         const titleUpperForHeader = projectName ? projectName.toUpperCase() : "";
+        // The title is raised to sit at the middle of the tallest image beside
+        // it. With no logo at all there is nothing to line up with, so it is
+        // not raised and simply sits on the line.
+        const headerImageEmuH = raceLogo ? logoEmuH : clientLogoBuffer ? clientEmuH : 0;
         const escapedTitleForHeader = titleUpperForHeader
           .replace(/&/g, "&amp;")
           .replace(/</g, "&lt;")
@@ -10726,20 +10849,23 @@ export async function generateReenaDocx(options: ExportOptions): Promise<ExportR
               `</w:tabs>` +
               `<w:spacing w:before="0" w:after="0"/>` +
             `</w:pPr>` +
-            // Logo — inline, at the left of the line.
-            `<w:r><w:rPr/><w:drawing>` +
-              `<wp:inline distT="0" distB="0" distL="0" distR="0">` +
-                `<wp:extent cx="${logoEmuW}" cy="${logoEmuH}"/>` +
-                `<wp:docPr id="999" name="Race Logo"/>` +
-                `<a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture">` +
-                  `<pic:pic>` +
-                    `<pic:nvPicPr><pic:cNvPr id="0" name="race_logo.png"/><pic:cNvPicPr/></pic:nvPicPr>` +
-                    `<pic:blipFill><a:blip r:embed="${logoRelId}"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill>` +
-                    `<pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="${logoEmuW}" cy="${logoEmuH}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr>` +
-                  `</pic:pic>` +
-                `</a:graphicData></a:graphic>` +
-              `</wp:inline>` +
-            `</w:drawing></w:r>` +
+            // RACE logo — inline, at the left of the line. Left out entirely
+            // when this project prints the client's logo alone, or none.
+            (raceLogo
+              ? `<w:r><w:rPr/><w:drawing>` +
+                  `<wp:inline distT="0" distB="0" distL="0" distR="0">` +
+                    `<wp:extent cx="${logoEmuW}" cy="${logoEmuH}"/>` +
+                    `<wp:docPr id="999" name="Race Logo"/>` +
+                    `<a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture">` +
+                      `<pic:pic>` +
+                        `<pic:nvPicPr><pic:cNvPr id="0" name="race_logo.png"/><pic:cNvPicPr/></pic:nvPicPr>` +
+                        `<pic:blipFill><a:blip r:embed="${logoRelId}"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill>` +
+                        `<pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="${logoEmuW}" cy="${logoEmuH}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr>` +
+                      `</pic:pic>` +
+                    `</a:graphicData></a:graphic>` +
+                  `</wp:inline>` +
+                `</w:drawing></w:r>`
+              : "") +
             // Center tab, then the title centred at the page midpoint. The title
             // run is raised (w:position, half-points) so it sits at the vertical
             // middle of the taller logo instead of on the logo's baseline.
@@ -10752,7 +10878,7 @@ export async function generateReenaDocx(options: ExportOptions): Promise<ExportR
                   `<w:rPr>` +
                     `<w:rFonts w:ascii="Neue Haas Grotesk Text Pro" w:hAnsi="Neue Haas Grotesk Text Pro"/>` +
                     `<w:b/><w:bCs/>` +
-                    `<w:position w:val="${Math.max(0, Math.round((logoEmuH / 914400) * 72 - 15.8))}"/>` +
+                    `<w:position w:val="${Math.max(0, Math.round((headerImageEmuH / 914400) * 72 - 15.8))}"/>` +
                     `<w:sz w:val="44"/><w:szCs w:val="44"/>` +
                     `<w:color w:val="44546A"/>` +
                   `</w:rPr>` +
@@ -10795,10 +10921,13 @@ export async function generateReenaDocx(options: ExportOptions): Promise<ExportR
           const clientRelXml = clientLogoBuffer
             ? `<Relationship Id="${clientRelId}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/client_logo.${clientLogoExt}"/>`
             : "";
+          const raceRelXml = raceLogo
+            ? `<Relationship Id="${logoRelId}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/race_logo.png"/>`
+            : "";
           const hdrRelsXml =
             `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
             `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">` +
-              `<Relationship Id="${logoRelId}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/race_logo.png"/>` +
+              raceRelXml +
               clientRelXml +
             `</Relationships>`;
           renderedZip.file(hdrRelsPath, hdrRelsXml);
@@ -10858,8 +10987,12 @@ export async function generateReenaDocx(options: ExportOptions): Promise<ExportR
         }
 
         console.log("[CLIENT DOCX HEADER]", {
-          logoFile: LOGO_PATH,
-          logoSize: logoBuffer.length,
+          logoMode,
+          logoChoice: logoModeLabel(logoMode),
+          raceLogoPrinted: !!raceLogo,
+          clientLogoPrinted: !!clientLogoBuffer,
+          logoFile: raceLogo ? LOGO_PATH : "(not printed)",
+          logoSize: raceLogo ? raceLogo.length : 0,
           logoEmuW,
           logoEmuH,
           logoInchesW: (logoEmuW / 914400).toFixed(3),
@@ -10869,8 +11002,6 @@ export async function generateReenaDocx(options: ExportOptions): Promise<ExportR
           headersUpdated: headersToUpdate,
           headerPatched,
         });
-      } else {
-        console.warn("[CLIENT DOCX HEADER] logo file not found at", LOGO_PATH);
       }
     } catch (hdrErr) {
       console.error("[CLIENT DOCX HEADER] header injection failed - non-fatal:", hdrErr);
@@ -10907,6 +11038,12 @@ export async function generateReenaDocx(options: ExportOptions): Promise<ExportR
   // The now-spare parts are LEFT IN THE FILE, simply unreferenced: deleting
   // parts risks Word's "unreadable content" repair prompt for no real gain.
   try {
+    // This pass sits OUTSIDE the polish block above, which had the only
+    // `renderedZip` in scope - so reading it here threw before a single
+    // reference was repointed, and the merge quietly never happened. The
+    // zip is the one docxtemplater holds, so asking for it again hands back
+    // the same file every other pass in this function works on.
+    const renderedZip = doc.getZip();
     const hfDocFile = renderedZip.file("word/document.xml");
     const hfRelsFile = renderedZip.file("word/_rels/document.xml.rels");
     if (hfDocFile && hfRelsFile) {
@@ -10953,7 +11090,7 @@ export async function generateReenaDocx(options: ExportOptions): Promise<ExportR
       let hdrRepointed = 0;
       let ftrRepointed = 0;
       if (hdrKeep) {
-        hfDocXml = hfDocXml.replace(/<w:headerReference\b[^>]*\/>/g, (tag) => {
+        hfDocXml = hfDocXml.replace(/<w:headerReference\b[^>]*\/>/g, (tag: string) => {
           const type = (tag.match(/w:type="([^"]+)"/) || [])[1] || "default";
           const next = `<w:headerReference w:type="${type}" r:id="${hdrKeep}"/>`;
           if (next !== tag) hdrRepointed += 1;
@@ -10961,7 +11098,7 @@ export async function generateReenaDocx(options: ExportOptions): Promise<ExportR
         });
       }
       if (ftrKeep) {
-        hfDocXml = hfDocXml.replace(/<w:footerReference\b[^>]*\/>/g, (tag) => {
+        hfDocXml = hfDocXml.replace(/<w:footerReference\b[^>]*\/>/g, (tag: string) => {
           const type = (tag.match(/w:type="([^"]+)"/) || [])[1] || "default";
           const next = `<w:footerReference w:type="${type}" r:id="${ftrKeep}"/>`;
           if (next !== tag) ftrRepointed += 1;
@@ -11733,10 +11870,14 @@ export async function generateReenaDocx(options: ExportOptions): Promise<ExportR
       const part = zip.file(partName);
       if (!part) continue;
       const before = part.asText();
-      const after = before.replace(R_FONTS_RE, () => {
-        runsRewritten += 1;
-        return rFontsAll;
-      });
+      // Same again for the typeface: a font chosen in one of the editing
+      // boxes stays, the rest of the report is made to match.
+      const after = outsideKeptFormatting(before, (chunk) =>
+        chunk.replace(R_FONTS_RE, () => {
+          runsRewritten += 1;
+          return rFontsAll;
+        })
+      );
       if (after !== before) {
         zip.file(partName, after);
         partsTouched += 1;
@@ -11746,6 +11887,19 @@ export async function generateReenaDocx(options: ExportOptions): Promise<ExportR
       partsTouched,
       runsRewritten,
     });
+
+    // Both passes have had their say, so the fences have done their job.
+    let fencesDropped = 0;
+    for (const partName of Object.keys(zip.files)) {
+      if (!/^word\/(document|header\d+|footer\d+)\.xml$/.test(partName)) continue;
+      const part = zip.file(partName);
+      if (!part) continue;
+      const before = part.asText();
+      if (before.indexOf(KEEP_FORMAT_OPEN) === -1 && before.indexOf(KEEP_FORMAT_CLOSE) === -1) continue;
+      zip.file(partName, dropKeepFormatFences(before));
+      fencesDropped += 1;
+    }
+    if (fencesDropped > 0) console.log("[font] kept-formatting fences removed", { parts: fencesDropped });
   } catch (err) {
     console.error("[font] whole-document font pass failed (non-fatal):", err);
   }
