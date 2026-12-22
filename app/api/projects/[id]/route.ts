@@ -54,6 +54,25 @@ async function ensureLogoModeColumn() {
   }
 }
 
+// Lazily add the column that turns the category drawings off for a WHOLE
+// project. A single point can already be set to print none
+// (reports.hide_category_icon); this is the same answer given once for
+// every point, for a project whose symbols say nothing useful anywhere.
+// A project that has never been asked reads as 0, so an older database
+// prints exactly what it printed before.
+async function ensureHideCategoryIconsColumn() {
+  try {
+    const [rows] = await pool.query("SHOW COLUMNS FROM projects LIKE 'hide_category_icons'");
+    if (!Array.isArray(rows) || rows.length === 0) {
+      await pool.query(
+        "ALTER TABLE projects ADD COLUMN hide_category_icons TINYINT(1) NOT NULL DEFAULT 0"
+      );
+    }
+  } catch (e) {
+    console.error("[api/projects/:id] ensureHideCategoryIconsColumn failed:", e);
+  }
+}
+
 function isUnauthorizedError(error: unknown) {
   return (error as { message?: string })?.message === "Unauthorized";
 }
@@ -121,6 +140,8 @@ export async function PUT(request: Request, context: RouteContext) {
     if (body?.client_logo_url !== undefined) await ensureClientLogoColumn();
     // Same for the logo choice.
     if (body?.logo_mode !== undefined) await ensureLogoModeColumn();
+    // And for the project-wide category-symbol switch.
+    if (body?.hide_category_icons !== undefined) await ensureHideCategoryIconsColumn();
     const columns = await getProjectColumns();
 
     const updates: Record<string, unknown> = {};
@@ -169,6 +190,16 @@ export async function PUT(request: Request, context: RouteContext) {
         );
       }
       updates.logo_mode = normalizeLogoMode(body.logo_mode);
+    }
+
+    if (body?.hide_category_icons !== undefined && columns.has("hide_category_icons")) {
+      // Anything truthy means "print no category symbols in this project".
+      const off =
+        body.hide_category_icons === true ||
+        body.hide_category_icons === 1 ||
+        body.hide_category_icons === "1" ||
+        body.hide_category_icons === "true";
+      updates.hide_category_icons = off ? 1 : 0;
     }
 
     if (columns.has("last_modified_by")) {

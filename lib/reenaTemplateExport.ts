@@ -4434,6 +4434,14 @@ export async function generateReenaDocx(options: ExportOptions): Promise<ExportR
   if (!projectRow) throw new Error("Project not found");
   console.log("[export actual] project found:", !!projectRow);
 
+  // One answer for the whole project: print no category drawing against any
+  // point. A project that has never been asked prints them, as it always did.
+  const hideAllCategoryIcons =
+    Number((projectRow as { hide_category_icons?: unknown }).hide_category_icons ?? 0) === 1;
+  if (hideAllCategoryIcons) {
+    console.log("[export] category symbols are switched off for this whole project");
+  }
+
   const projectName =
     String(projectRow.name || projectRow.title || projectRow.project_name || "PROJECT").trim() ||
     "PROJECT";
@@ -5868,9 +5876,11 @@ export async function generateReenaDocx(options: ExportOptions): Promise<ExportR
       bufferSize: entry?.buffer?.length || 0,
     });
 
-    // A point can be set to print no category drawing at all, while keeping
-    // its category for the grid, the summary tables and the sorting.
+    // A category drawing can be switched off for the WHOLE project, or for
+    // one point on its own. Either answer hides it; the category itself is
+    // kept, so the grid, the summary tables and the sorting are unaffected.
     const iconHidden =
+      hideAllCategoryIcons ||
       Number((r as { hide_category_icon?: unknown }).hide_category_icon ?? 0) === 1;
     const categoryIcon = iconHidden ? null : await loadCategoryIcon(r.category);
     let categoryIconKey = "";

@@ -73,6 +73,8 @@ type ProjectRow = {
   client_logo_url?: string | null;
   /** Which logos the report prints - see lib/reportLogos.ts. */
   logo_mode?: string | null;
+  /** 1 = print no category symbol against any point in this project. */
+  hide_category_icons?: number | boolean | null;
 };
 
 type ReportRow = {
@@ -1727,6 +1729,32 @@ export default function ProjectReportsPage() {
       toast(e?.message || "Could not save the logo choice");
     } finally {
       setClientLogoBusy(false);
+    }
+  };
+
+  // One answer for the whole project: print the category symbols, or none
+  // of them. A point can still be set on its own (the tick in its own form),
+  // and either answer hides that point's symbol.
+  const hideAllCategoryIcons = Number(project?.hide_category_icons ?? 0) === 1;
+  const [categoryIconBusy, setCategoryIconBusy] = useState(false);
+  const saveHideCategoryIcons = async (hide: boolean) => {
+    if (!projectId || hide === hideAllCategoryIcons) return;
+    try {
+      setCategoryIconBusy(true);
+      await apiRequestJson(`/api/projects/${encodeURIComponent(projectId)}`, {
+        method: "PUT",
+        body: JSON.stringify({ hide_category_icons: hide ? 1 : 0 }),
+      });
+      setProject((p) => (p ? { ...p, hide_category_icons: hide ? 1 : 0 } : p));
+      toast(
+        hide
+          ? "Saved — this project's report prints no category symbols."
+          : "Saved — this project's report prints the category symbols again."
+      );
+    } catch (e: any) {
+      toast(e?.message || "Could not save the category-symbol choice");
+    } finally {
+      setCategoryIconBusy(false);
     }
   };
 
@@ -3923,6 +3951,7 @@ export default function ProjectReportsPage() {
           <EditReportModal
             report={editReportRow}
             projectId={projectId}
+            allCategoryIconsHidden={hideAllCategoryIcons}
             prevKm={(() => {
               const idx = filteredSortedReports.findIndex((x) => x.id === editReportRow.id);
               for (let j = idx - 1; j >= 0; j -= 1) {
@@ -4645,6 +4674,29 @@ export default function ProjectReportsPage() {
                         style={{ width: 16, height: 16 }}
                       />
                       Watermark
+                    </label>
+
+                    {/* One tick for the whole project, rather than going into
+                        every point in turn. Remembered with the project, so it
+                        holds for the next export too. */}
+                    <label
+                      style={{
+                        display: "inline-flex",
+                        gap: 8,
+                        alignItems: "center",
+                        fontWeight: 800,
+                        opacity: categoryIconBusy ? 0.6 : 1,
+                      }}
+                      title="Print the category drawing beside every point. Untick it to leave the symbols out of this project's whole report - a single point can still be set on its own in its Edit form."
+                    >
+                      <input
+                        type="checkbox"
+                        checked={!hideAllCategoryIcons}
+                        disabled={categoryIconBusy}
+                        onChange={(e) => saveHideCategoryIcons(!e.target.checked)}
+                        style={{ width: 16, height: 16 }}
+                      />
+                      Category symbols
                     </label>
                   </div>
                 ) : (
@@ -6905,6 +6957,7 @@ function EditReportModal({
   projectId,
   prevKm,
   nextKm,
+  allCategoryIconsHidden,
   onClose,
   onSave,
 }: {
@@ -6912,6 +6965,8 @@ function EditReportModal({
   projectId: string;
   prevKm: number | null;
   nextKm: number | null;
+  /** The whole project is already set to print no category symbols. */
+  allCategoryIconsHidden?: boolean;
   onClose: () => void;
   onSave: (payload: {
     category: string;
@@ -7322,6 +7377,13 @@ function EditReportModal({
             />
             Do not print the category symbol for this point
           </label>
+          {allCategoryIconsHidden ? (
+            <div style={{ fontSize: 12, fontWeight: 700, color: "#B54708" }}>
+              This whole project is already set to print no category symbols, so this
+              point prints none either way. The switch for the project is{" "}
+              <b>Category symbols</b> in the Export window.
+            </div>
+          ) : null}
         </div>
 
         <div style={{ display: "grid", gap: 8 }}>
