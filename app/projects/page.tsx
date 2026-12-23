@@ -520,39 +520,89 @@ function haversineKm(lat1: number, lon1: number, lat2: number, lon2: number) {
   return 2 * R * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
 }
 
-async function getRoadDistanceKm(
-  fromLat: number,
-  fromLon: number,
-  toLat: number,
-  toLon: number
-): Promise<number> {
+/** One leg of the route: how long it is, and whether the road was measured. */
+type RouteLeg = { km: number; routed: boolean };
+
+/**
+ * The road distance of every leg of a route, in one go.
+ *
+ * This used to ask a free public demo server for ONE LEG AT A TIME - three
+ * hundred requests in a burst for a long route - and whenever that server
+ * refused, the leg quietly became a straight line. One KM column then held
+ * road distances for some legs and crow-flies distances for others, with
+ * nothing to tell them apart, and the total read short against Google.
+ *
+ * The whole route now goes to our own server in one request, which measures
+ * it with this project's OpenRouteService key - the same one that draws the
+ * road line in the GPX. Any leg that truly cannot be routed comes back
+ * marked, and the person importing is told how many.
+ */
+async function fetchRouteLegs(
+  points: Array<[number, number] | null>,
+  headers: Record<string, string>
+): Promise<{
+  legs: RouteLeg[];
+  straightLegs: number;
+  measurableLegs: number;
+  detail: string;
+  code: string;
+}> {
+  const straightLine = (): RouteLeg[] => {
+    const out: RouteLeg[] = [];
+    for (let i = 1; i < points.length; i += 1) {
+      const a = points[i - 1];
+      const b = points[i];
+      out.push({ km: a && b ? haversineKm(a[0], a[1], b[0], b[1]) : 0, routed: false });
+    }
+    return out;
+  };
+  const measurable = () => {
+    let n = 0;
+    for (let i = 1; i < points.length; i += 1) if (points[i - 1] && points[i]) n += 1;
+    return n;
+  };
+  if (points.length < 2) {
+    return { legs: [], straightLegs: 0, measurableLegs: 0, detail: "", code: "OK" };
+  }
+
   try {
-    const url = `https://router.project-osrm.org/route/v1/driving/${encodeURIComponent(
-      fromLon
-    )},${encodeURIComponent(fromLat)};${encodeURIComponent(
-      toLon
-    )},${encodeURIComponent(toLat)}?overview=false`;
-
-    const res = await fetch(url, {
-      headers: {
-        Accept: "application/json",
-      },
+    const res = await fetch("/api/route-distance", {
+      method: "POST",
+      credentials: "include",
+      headers: { "Content-Type": "application/json", ...headers },
+      body: JSON.stringify({ coordinates: points }),
     });
-
-    if (!res.ok) {
-      return haversineKm(fromLat, fromLon, toLat, toLon);
+    const data = await res.json().catch(() => null);
+    if (!res.ok || !Array.isArray(data?.legs) || data.legs.length !== points.length - 1) {
+      const legs = straightLine();
+      return {
+        legs,
+        straightLegs: measurable(),
+        measurableLegs: measurable(),
+        detail: String(data?.error || data?.detail || `HTTP ${res.status}`),
+        code: String(data?.code || "FAILED"),
+      };
     }
-
-    const data = await res.json();
-    const meters = data?.routes?.[0]?.distance;
-
-    if (!Number.isFinite(meters)) {
-      return haversineKm(fromLat, fromLon, toLat, toLon);
-    }
-
-    return Number(meters) / 1000;
-  } catch {
-    return haversineKm(fromLat, fromLon, toLat, toLon);
+    const legs: RouteLeg[] = data.legs.map((l: any) => ({
+      km: Number(l?.km) || 0,
+      routed: l?.routed === true,
+    }));
+    return {
+      legs,
+      straightLegs: Number(data.straightLegs) || 0,
+      measurableLegs: Number(data.measurableLegs) || measurable(),
+      detail: String(data.detail || ""),
+      code: String(data.code || "OK"),
+    };
+  } catch (e: any) {
+    const legs = straightLine();
+    return {
+      legs,
+      straightLegs: measurable(),
+      measurableLegs: measurable(),
+      detail: e?.message || "could not reach the server",
+      code: "FAILED",
+    };
   }
 }
 
@@ -1389,6 +1439,15 @@ export default function ProjectsPage() {
   const [previewRows, setPreviewRows] = useState<Record<string, any>[]>([]);
   const [previewFileName, setPreviewFileName] = useState<string>("master_preview.xlsx");
   const [previewReady, setPreviewReady] = useState(false);
+  // How the KM in the preview was arrived at. A leg the road could not be
+  // measured on is a straight line, and saying so here is the whole point:
+  // it used to happen silently.
+  const [routeMeasure, setRouteMeasure] = useState<{
+    straightLegs: number;
+    totalLegs: number;
+    detail: string;
+    code: string;
+  } | null>(null);
 
   const filtered = useMemo(() => {
     let list = projects;
@@ -2020,6 +2079,7 @@ export default function ProjectsPage() {
     setPreviewRows([]);
     setPreviewFileName("master_preview.xlsx");
     setPreviewReady(false);
+    setRouteMeasure(null);
 
     if (masterInputRef.current) masterInputRef.current.value = "";
     if (imagesInputRef.current) imagesInputRef.current.value = "";
@@ -2092,6 +2152,22 @@ export default function ProjectsPage() {
       return String(a.point_key).localeCompare(String(b.point_key));
     });
 
+    // The road distance of every leg, measured in one go rather than one
+    // request per point. A point without GPS contributes no distance, but it
+    // keeps its place in the list so each leg lines up with the right pair.
+    const routePoints: Array<[number, number] | null> = sorted.map((r) =>
+      r.latitude != null && r.longitude != null
+        ? ([r.latitude, r.longitude] as [number, number])
+        : null
+    );
+    const measured = await fetchRouteLegs(routePoints, authHeaders());
+    setRouteMeasure({
+      straightLegs: measured.straightLegs,
+      totalLegs: measured.measurableLegs,
+      detail: measured.detail,
+      code: measured.code,
+    });
+
     let cumulativeKm = 0;
     const previewRowsResult: Array<Record<string, any>> = [];
 
@@ -2099,24 +2175,25 @@ export default function ProjectsPage() {
       const row = sorted[index];
 
       let legKm = 0;
+      let legRouted = true;
 
       if (index > 0) {
+        const leg = measured.legs[index - 1];
         const prev = sorted[index - 1];
-        // Only measure a leg when BOTH endpoints have GPS; a no-GPS point
+        // Only count a leg when BOTH endpoints have GPS; a no-GPS point
         // doesn't contribute distance (and mustn't be read as 0,0).
-        if (
+        const bothHaveGps =
           prev.latitude != null &&
           prev.longitude != null &&
           row.latitude != null &&
-          row.longitude != null
-        ) {
-          legKm = await getRoadDistanceKm(
-            prev.latitude,
-            prev.longitude,
-            row.latitude,
-            row.longitude
-          );
+          row.longitude != null;
+        if (bothHaveGps && leg) {
+          legKm = leg.km;
+          legRouted = leg.routed;
           cumulativeKm += legKm;
+        } else if (!bothHaveGps) {
+          // Nothing to measure, so nothing is claimed about it either.
+          legRouted = true;
         }
       }
 
@@ -2133,6 +2210,9 @@ export default function ProjectsPage() {
         location,
         leg_kms: index === 0 ? "0.0000" : legKm.toFixed(4),
         kms: cumulativeKm.toFixed(4),
+        // Said plainly in the sheet as well as on screen: a leg the road
+        // could not be measured on is a straight line, not a road distance.
+        km_measured_by: index === 0 ? "start" : legRouted ? "road" : "straight line",
         category: row.category || "",
         description: row.description || "",
         file_name: row.file_name || "",
@@ -2163,6 +2243,7 @@ export default function ProjectsPage() {
     setSummary(null);
     setPreviewRows([]);
     setPreviewReady(false);
+    setRouteMeasure(null);
 
     if (!file) {
       setMasterPreview("");
@@ -2201,6 +2282,7 @@ export default function ProjectsPage() {
       setMasterPreview("");
       setPreviewRows([]);
       setPreviewReady(false);
+      setRouteMeasure(null);
       toast(err?.message || String(err));
     }
   };
@@ -4123,9 +4205,12 @@ export default function ProjectsPage() {
               <br />
               <b>location</b> = improved reverse geocoded address
               <br />
-              <b>leg_kms</b> = distance from previous point
+              <b>leg_kms</b> = road distance from the previous point
               <br />
-              <b>kms</b> = cumulative route distance
+              <b>kms</b> = cumulative road distance along the route
+              <br />
+              <b>km_measured_by</b> = &quot;road&quot;, or &quot;straight line&quot; for a leg that
+              could not be routed
               <br />
               <br />
               One <b>point_key</b> inside one project can be imported only once.
@@ -4249,6 +4334,48 @@ export default function ProjectsPage() {
                     </div>
                   )}
                   {masterPreview && <pre style={styles.previewBox}>{masterPreview}</pre>}
+                  {previewReady && routeMeasure && routeMeasure.totalLegs > 0 && (
+                    <div
+                      style={{
+                        marginTop: 10,
+                        padding: "10px 12px",
+                        borderRadius: 12,
+                        fontSize: 12,
+                        fontWeight: 800,
+                        lineHeight: 1.5,
+                        border:
+                          routeMeasure.straightLegs > 0
+                            ? "1px solid #FEC84B"
+                            : "1px solid #A6F4C5",
+                        background: routeMeasure.straightLegs > 0 ? "#FFFAEB" : "#F6FEF9",
+                        color: routeMeasure.straightLegs > 0 ? "#B54708" : "#027A48",
+                      }}
+                    >
+                      {routeMeasure.straightLegs === 0 ? (
+                        <>
+                          ✓ All {routeMeasure.totalLegs} distances were measured along the road.
+                        </>
+                      ) : routeMeasure.straightLegs >= routeMeasure.totalLegs ? (
+                        <>
+                          ⚠ None of the {routeMeasure.totalLegs} distances could be measured along
+                          the road, so every <b>kms</b> below is a straight line and will read
+                          short against Google.
+                          {routeMeasure.code === "UNCONFIGURED"
+                            ? " No directions key is set on the server (ORS_API_KEY)."
+                            : routeMeasure.detail
+                              ? ` Reason: ${routeMeasure.detail}`
+                              : ""}
+                        </>
+                      ) : (
+                        <>
+                          ⚠ {routeMeasure.straightLegs} of {routeMeasure.totalLegs} distances could
+                          not be measured along the road and are straight lines, so those legs read
+                          short. The <b>km_measured_by</b> column in the preview says which.
+                          {routeMeasure.detail ? ` Reason: ${routeMeasure.detail}` : ""}
+                        </>
+                      )}
+                    </div>
+                  )}
                   {previewReady && (
                     <div style={{ marginTop: 10 }}>
                       <button
